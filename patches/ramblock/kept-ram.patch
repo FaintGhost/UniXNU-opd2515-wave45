@@ -1,0 +1,118 @@
+diff --git a/NativeRamBlock.cpp b/NativeRamBlock.cpp
+index f8c6619..2d7bb4e 100644
+--- a/NativeRamBlock.cpp
++++ b/NativeRamBlock.cpp
+@@ -270,6 +270,27 @@ public:
+   // asks for Setup (BootWatchdogPolicy.c). It is the only way the store is made anew: a store of another seed, a blank or a damaged one
+   // is kept as it is on any other boot.
+   static bool discardRequested() { uint32_t v = 0; return PE_parse_boot_argn("data-reset", &v, sizeof v) && (v == 1 || v == 2); }
++  // On the compact iPadOS layout a foreign overlay must stay untouched. Move
++  // the imported pages into the volatile sparse disk while gate excludes I/O.
++  void enableKeptRam() {
++    uint32_t enabled = 0;
++    if (!isBig || metadata || overlay.header != 3 || big.bytes != (22ULL << 30) ||
++        !PE_parse_boot_argn("kept-ram", &enabled, sizeof(enabled)) || enabled != 1) return;
++    const uint64_t slots = big.bytes / 4096;
++    sparse.pages = static_cast<uint8_t **>(IOMallocZero(slots * sizeof(uint8_t *)));
++    if (!sparse.pages) {
++      IOLog("NativeRamBlock: volatile page table allocation failed\n");
++      return;
++    }
++    for (uint64_t i = 0; i < big.count; ++i) sparse.pages[big.index[i]] = big.page[i];
++    sparse.resident = big.resident;
++    const uint64_t entries = big.capacity ? big.capacity : 1;
++    IOFree(big.index, entries * sizeof(uint64_t));
++    IOFree(big.page, entries * sizeof(uint8_t *));
++    big = {};
++    isBig = false;
++    IOLog("NativeRamBlock: kept store untouched, volatile Data enabled (1 GiB resident limit)\n");
++  }
+   void attachStore() {
+     if (!gate) return;
+     IOLockLock(gate);
+@@ -325,6 +346,7 @@ public:
+           overlay.active = false;
+           IOLog("NativeRamBlock: the persistent store holds no Data of this seed (header %d); kept, Data runs from the seed: "
+                 "use Install and boot to start it over\n", overlay.header);
++          if (mode == 2) enableKeptRam();
+         } else if (result == persist::Open::Fresh) {
+           native_data_persist_state = 3;
+           direct = mode == 2;
+@@ -606,10 +628,14 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
+   if(sparse.pages||isBig){
+     struct Operations {
+       IOMemoryDescriptor *buffer;
+-      uint8_t *allocate(){return static_cast<uint8_t *>(IOMallocZero(4096));}
++      const RamSparseDisk &disk;
++      uint8_t *allocate(){
++        if (disk.bytes > 0x80000000ULL && disk.resident >= (1ULL << 30)) return nullptr;
++        return static_cast<uint8_t *>(IOMallocZero(4096));
++      }
+       uint64_t read(uint64_t at,void *p,uint64_t n){return buffer->readBytes(at,p,n);}
+       uint64_t copy(uint64_t at,const void *p,uint64_t n){return buffer->writeBytes(at,p,n);}
+-    } ops={buffer};
++    } ops={buffer,sparse};
+     bool write=buffer->getDirection()==kIODirectionOut;
+     {
+     actual=ramSparseIO(sparse,write,block*512,bytes,ops,noMemory);
+diff --git a/Test/virtual-gpt-io.cpp b/Test/virtual-gpt-io.cpp
+index 3a2b260..00ef04e 100644
+--- a/Test/virtual-gpt-io.cpp
++++ b/Test/virtual-gpt-io.cpp
+@@ -53,7 +53,7 @@ unsigned native_ufs_store_gpt_check() {
+   return store.checks.size() != store.failCheck;
+ }
+ int native_ufs_store_open(uint64_t n, uint64_t *base, const char **) {
+-  assert(n == window);
++  assert(n == window || n == persist::windowBlocks(22ULL << 18));
+   *base = 123456;
+   store.trace.emplace_back('O', 0, n, Bytes{});
+   return 1;
+@@ -569,8 +569,47 @@ static void lifecycle() {
+ }
+ #endif
+ 
++#if !XNU_TARGET_OS_OSX
++static void keptRam() {
++  constexpr uint64_t count = 22ULL << 18;
++  seed(count);
++  store = {};
++  Bytes header(4096), foreign(32, 0xaa);
++  persist::encodeHeader(header.data(), count, foreign.data(), 1);
++  store.durable[0] = header;
++  const Image original = store.durable;
++  for (int round = 0; round < 4; ++round) {
++    boot.clear();
++    if (round) boot["kept-ram"] = 1;
++    NativeRamBlock disk;
++    startDisk(disk, count * 8);
++    failSize = round == 1 ? count * sizeof(uint8_t *) : 0;
++    disk.attachStore();
++    failSize = 0;
++    assert(native_data_persist_state == 7 && native_data_persist_header == 3);
++    assert(readDisk(disk, 0, 16) == Bytes(packedSeed.begin()+64, packedSeed.begin()+64+8192));
++    assert(readDisk(disk, 16, 8) == Bytes(4096));
++    assert(readDisk(disk, count*8-8, 8) == Bytes(packedSeed.end()-4096, packedSeed.end()));
++    Bytes data(1024, 0x6a);
++    if (round < 2) request(disk, kIODirectionOut, 15, 2, data, kIOReturnNotReady);
++    else {
++      writeDisk(disk, 15, data);
++      assert(readDisk(disk, 15, 2) == data);
++      assert(!disk.doSynchronize(0, 0, 0));
++    }
++    finish(disk);
++    assert(store.durable == original && store.cache.empty());
++    for (auto &op : store.trace) assert(std::get<0>(op) == 'O' || std::get<0>(op) == 'R');
++  }
++  puts("PASS kept-ram: foreign store untouched, volatile read/write, reboot, allocation failure");
++}
++#endif
++
+ int main() {
+   controls();
++#if !XNU_TARGET_OS_OSX
++  keptRam();
++#endif
+ #if XNU_TARGET_OS_OSX
+   discovery();
+   roundTrip(false);

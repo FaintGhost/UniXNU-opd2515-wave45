@@ -92,6 +92,11 @@ jobs:
             git apply --check "$p"
             git apply "$p"
           done
+          git -C drivers/RamBlock apply --check "$GITHUB_WORKSPACE/device/patches/ramblock/kept-ram.patch"
+          git -C drivers/RamBlock apply "$GITHUB_WORKSPACE/device/patches/ramblock/kept-ram.patch"
+          xcrun clang++ -std=c++17 -O1 -Wall -Wextra -Werror -DXNU_TARGET_OS_OSX=0 \
+            -fsanitize=address,undefined drivers/RamBlock/Test/virtual-gpt-io.cpp -o "$RUNNER_TEMP/test-kept-ram"
+          "$RUNNER_TEMP/test-kept-ram"
           for p in ../device/patches/xnuprelink/*.patch; do
             echo "Applying XnuPrelink $(basename "$p")"
             git -C kits/XnuPrelink apply --check "$GITHUB_WORKSPACE/device/patches/xnuprelink/$(basename "$p")"
