@@ -85,6 +85,10 @@ static volatile uint32_t gTouchSleeping = 0;
 void opd2515_touch_set_sleep(int sleep) {
     __atomic_store_n(&gTouchSleeping, sleep ? 1u : 0u, __ATOMIC_RELEASE);
 }
+void opd2515_buttons_wake_by_touch(void);
+uint64_t opd2515_buttons_screen_off_ms(void);
+int opd2515_lpm_is_sleeping(void);
+static uint32_t gTouchWakeEnabled = 1u;
 static void (*volatile gTouchHidSink)(void *) = nullptr;
 static void *volatile gTouchHidCtx = nullptr;
 void opd2515_touch_set_sink(void (*sink)(void *), void *ctx) {
@@ -694,6 +698,11 @@ struct GoodixSession {
     opd2515_touch::HbpEngineState hbp = {};
     opd2515_touch::HbpFrameOutput hbpOut = {};
     int32_t  recBuf[kMaxTaxels] = {};
+    int32_t  sleepBase[kMaxTaxels] = {};
+    bool     sleepBaseReady = false;
+    uint32_t sleepBaseCount = 0;
+    uint32_t sleepWakeStreak = 0;
+    uint32_t sleepLastTag = ~0u;
 };
 
 static uint32_t gPerfScratch[opd2515_touch::TouchPerfRing::kCap] = {};
@@ -2200,11 +2209,81 @@ void touchBringupThread(void *, wait_result_t) {
     uint32_t prevCount = 0;
     uint32_t moveSeq = 0;
     bool desktopRecalDone = false;
+    unsigned tw = 1u;
+    (void)PE_parse_boot_argn("touch-wake", &tw, sizeof(tw));
+    gTouchWakeEnabled = tw ? 1u : 0u;
     for (;;) {
         if (__atomic_load_n(&gTouchSleeping, __ATOMIC_ACQUIRE) != 0u) {
-            IOSleep(200);
+            if (!gTouchWakeEnabled || opd2515_lpm_is_sleeping() != 0 ||
+                opd2515_buttons_screen_off_ms() < 500ULL || !s->baseReady) {
+                s->sleepBaseReady = false;
+                s->sleepBaseCount = 0;
+                s->sleepWakeStreak = 0;
+                s->sleepLastTag = s->lastFrameTag;
+                IOSleep(80);
+                continue;
+            }
+            IOSleep(35);
+            uint8_t whdr[16] = {};
+            if (!goodixSpiRead(*s, s->frameDataAddr, whdr, sizeof(whdr), s->dummyLen)) continue;
+            if (whdr[0] != 0x80u) continue;
+            const uint32_t wtag = opd2515_touch::legacyFrameTag(whdr);
+            if (wtag == s->sleepLastTag) continue;
+            s->sleepLastTag = wtag;
+            const size_t wprefix = 1u + 4u + s->dummyLen;
+            const size_t wtotal = wprefix + GoodixSession::kFrameReadLen;
+            memset(s->frameTx, 0, wtotal);
+            s->frameTx[0] = kGoodixSpiReadFlag;
+            s->frameTx[1] = static_cast<uint8_t>(s->frameDataAddr >> 24);
+            s->frameTx[2] = static_cast<uint8_t>(s->frameDataAddr >> 16);
+            s->frameTx[3] = static_cast<uint8_t>(s->frameDataAddr >> 8);
+            s->frameTx[4] = static_cast<uint8_t>(s->frameDataAddr);
+            for (unsigned i = 0; i < s->dummyLen; ++i) s->frameTx[5 + i] = 0xFF;
+            __atomic_store_n(&gInFrameDma, 1u, __ATOMIC_RELEASE);
+            const int wrc = geni_spi_transfer(&s->spi, s->frameTx, s->frameRx, wtotal, 0);
+            __atomic_store_n(&gInFrameDma, 0u, __ATOMIC_RELEASE);
+            if (wrc != 0) continue;
+            const uint8_t *wf = s->frameRx + wprefix;
+            uint8_t wzero = 0;
+            goodixSpiWrite(*s, s->frameDataAddr, &wzero, 1);
+            if (wf[0] != 0x80u || wf[1] == 0x05u) continue;
+            const uint8_t *wmat = wf + GoodixSession::kFrameHdrLen;
+            constexpr uint32_t kWN = GoodixSession::kMaxTaxels;
+            if (!s->sleepBaseReady) {
+                if (s->sleepBaseCount == 0u) memset(s->sleepBase, 0, sizeof(s->sleepBase));
+                for (uint32_t i = 0; i < kWN; ++i) {
+                    s->sleepBase[i] += static_cast<int32_t>(le16(wmat + i * 2u));
+                }
+                if (++s->sleepBaseCount >= 3u) {
+                    for (uint32_t i = 0; i < kWN; ++i) s->sleepBase[i] /= 3;
+                    s->sleepBaseReady = true;
+                }
+                continue;
+            }
+            int32_t peak = 0;
+            for (uint32_t i = 0; i < kWN; ++i) {
+                int32_t d = static_cast<int32_t>(le16(wmat + i * 2u)) - s->sleepBase[i];
+                if (d < 0) d = -d;
+                if (d > peak) peak = d;
+            }
+            const int32_t wakeThresh = (gThresh * 2 > 180) ? (gThresh * 2) : 180;
+            if (peak >= wakeThresh && peak < 6000) {
+                if (++s->sleepWakeStreak >= 2u) {
+                    sm8845_usbcon_printf("[touch] tap-to-wake triggered (peak=%d thr=%d)\r\n", peak, wakeThresh);
+                    s->sleepBaseReady = false;
+                    s->sleepBaseCount = 0;
+                    s->sleepWakeStreak = 0;
+                    opd2515_buttons_wake_by_touch();
+                    IOSleep(250);
+                }
+            } else {
+                s->sleepWakeStreak = 0;
+            }
             continue;
         }
+        s->sleepBaseReady = false;
+        s->sleepBaseCount = 0;
+        s->sleepWakeStreak = 0;
         gLastIrqIo = s->tlmmIrq.rd32(0x04);
         gLastRstIo = s->tlmmRst.rd32(0x04);
 

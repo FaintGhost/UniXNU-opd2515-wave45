@@ -12,6 +12,7 @@ HEADER = struct.Struct("<8sII")
 ENTRY = struct.Struct("<96sII")
 ROOT = 'mnt/vendor/persist/sensors/registry'
 VENDOR = 'vendor/etc/sensors'
+ODM = 'odm/etc/sensor'
 
 
 def pack(entries):
@@ -55,10 +56,17 @@ def capture(adb, serial):
     if read('id -u').strip() != b'0':
         raise RuntimeError("root read access required")
     files = {}
-    paths = {ROOT+'/registry': 'sensors/registry', VENDOR+'/config': 'sensors/config'}
+    # Ordered most-specific first; tar_roots lists ODM once so config/ is never archived twice.
+    paths = [
+        (ROOT + '/registry', 'sensors/registry'),
+        (VENDOR + '/config', 'sensors/config'),
+        (ODM + '/config', 'odm/config'),
+        (ODM, 'odm/sensor'),
+    ]
+    tar_roots = (ROOT + '/registry', VENDOR + '/config', ODM)
     single = {ROOT+'/'+k: 'sensors/regroot/'+k for k in ('sns_reg_version', 'parsed_file_list.csv')}
     single[VENDOR+'/sns_reg_config'] = 'sensors/sns_reg.conf'
-    stream = read('cd / && tar -cf - ' + ' '.join([*paths, *single]))
+    stream = read('cd / && tar -cf - ' + ' '.join([*tar_roots, *single]))
     with tarfile.open(fileobj=io.BytesIO(stream), mode='r:') as archive:
         for item in archive:
             if item.isdir():
@@ -68,7 +76,7 @@ def capture(adb, serial):
                 raise ValueError("unexpected member")
             name = single.get(str(path))
             if name is None:
-                for base, prefix in paths.items():
+                for base, prefix in paths:
                     if path.is_relative_to(base):
                         name = prefix + '/' + path.relative_to(base).as_posix()
                         break
@@ -77,8 +85,10 @@ def capture(adb, serial):
             if name in files:
                 raise ValueError("duplicate member")
             files[name] = archive.extractfile(item).read()
-    if not set(single.values()) <= files.keys() or not all(
-            any(k.startswith(v + '/') for k in files) for v in paths.values()):
+    required_prefixes = {prefix for _, prefix in paths}
+    if (not set(single.values()) <= files.keys() or
+            'odm/config/json_list' not in files or
+            not all(any(k.startswith(v + '/') for k in files) for v in required_prefixes)):
         raise ValueError("incomplete sensor capture")
     for key in ('soc_id', 'hw_platform', 'platform_subtype', 'platform_subtype_id',
                 'platform_version', 'revision'):

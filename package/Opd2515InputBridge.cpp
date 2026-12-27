@@ -61,6 +61,8 @@ void opd2515_pmic_irq_init(uint32_t volDownMap, void (*keyWakeCb)(void));
 int  opd2515_pmic_keys_armed(void);
 volatile uint32_t native_legacy_panel_off = 0;
 int  opd2515_buttons_is_screen_off(void);
+uint64_t opd2515_buttons_screen_off_ms(void);
+void opd2515_buttons_wake_by_touch(void);
 int  opd2515_buttons_is_sleep_paced(void);
 void opd2515_buttons_set_screen_off(int off, const char *reason);
 void opd2515_buttons_screen_off_for_sleep(void);
@@ -110,6 +112,7 @@ volatile uint8_t *gObsVa = nullptr;
 volatile uint32_t gWakeByPower = 0;
 volatile uint32_t gKeySeq = 0;
 volatile uint32_t gKeyDone = 0;
+volatile uint32_t gTouchWakeBusy = 0;
 bool              gSleepSeenReleased = false;
 uint32_t          gSleepReadErrs = 0;
 
@@ -401,7 +404,7 @@ void spmiButtonPollThread(void *, wait_result_t) {
             }
         }
         if (mask == 0u) __atomic_store_n(&gKeyDone, keySeq, __ATOMIC_RELEASE);
-        if (mask == 0u && opd2515_pmic_keys_armed()) {
+        if (mask == 0u && opd2515_buttons_is_screen_off() != 0 && opd2515_pmic_keys_armed()) {
             uint64_t deadline = 0;
             clock_interval_to_deadline(1000u, NSEC_PER_MSEC, &deadline);
             (void)assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gKeySeq)),
@@ -446,6 +449,33 @@ void native_accel_set_sink(void (*sink)(void *, int16_t, int16_t, int16_t, int32
 
 int opd2515_buttons_is_screen_off(void) {
     return __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+
+uint64_t opd2515_buttons_screen_off_ms(void) {
+    if (__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) == 0u) return 0ULL;
+    const uint64_t since = __atomic_load_n(&gScreenOffSinceAbs, __ATOMIC_ACQUIRE);
+    const uint64_t now = mach_absolute_time();
+    if (since == 0ULL || now <= since) return 0ULL;
+    uint64_t ns = 0ULL;
+    absolutetime_to_nanoseconds(now - since, &ns);
+    return ns / NSEC_PER_MSEC;
+}
+
+void opd2515_buttons_wake_by_touch(void) {
+    if (opd2515_buttons_is_screen_off() == 0 ||
+        opd2515_lpm_is_sleeping() != 0 ||
+        opd2515_buttons_screen_off_ms() < 500ULL) {
+        return;
+    }
+    if (__atomic_exchange_n(&gTouchWakeBusy, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+    applyScreenOffState(false, "touch-wake");
+    if (void (*sink)(void *, uint32_t) = __atomic_load_n(&gNativeButtonsSink, __ATOMIC_ACQUIRE)) {
+        void *ctx = gNativeButtonsCtx;
+        sink(ctx, 1u << 1); // Consumer Power press so SpringBoard wakes lock screen
+        IOSleep(40);
+        sink(ctx, 0u);
+    }
+    __atomic_store_n(&gTouchWakeBusy, 0u, __ATOMIC_RELEASE);
 }
 
 int opd2515_buttons_is_sleep_paced(void) {

@@ -42,9 +42,38 @@ void screenTransitionWork(thread_call_param_t, thread_call_param_t) {
         IOLockLock(gLock);
         const int32_t want = gPendingOff;
         gPendingOff = -1;
+        const int startPct = gLastPct > 0 ? gLastPct : 55;
         IOLockUnlock(gLock);
         if (want != 0 && want != 1) break;
-        opd2515_buttons_set_screen_off(want, "bl");
+        if (want == 1) {
+            // Smooth ~224 ms OLED fade-out before DCS 0x28/0x10/ULPS, immediately abortable on wake.
+            bool aborted = false;
+            if (__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) == 0u) {
+                for (int i = 15; i >= 1; --i) {
+                    IOLockLock(gLock);
+                    const bool wakePending = (gPendingOff == 0);
+                    const int restorePct = gLastPct > 0 ? gLastPct : 55;
+                    IOLockUnlock(gLock);
+                    if (wakePending) {
+                        opd2515_dpu_set_backlight(restorePct);
+                        aborted = true;
+                        break;
+                    }
+                    const int stepPct = (startPct * i) / 16;
+                    if (stepPct < 1) break;
+                    opd2515_dpu_set_backlight(stepPct);
+                    IOSleep(14);
+                }
+            }
+            if (aborted) continue;
+            IOLockLock(gLock);
+            const bool wakeAfterFade = (gPendingOff == 0);
+            IOLockUnlock(gLock);
+            if (wakeAfterFade) continue;
+            opd2515_buttons_set_screen_off(1, "bl");
+        } else {
+            opd2515_buttons_set_screen_off(0, "bl");
+        }
     }
 }
 
@@ -143,8 +172,6 @@ public:
         IOLockLock(gLock);
         bool enterWork = false;
         if (pct == 0) {
-            opd2515_dpu_set_backlight(0);
-            publish(this, 0);
             if (__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) == 0u || gPendingOff == 0) {
                 scheduleScreenStateLocked(1);
                 enterWork = true;
@@ -207,7 +234,7 @@ extern "C" void opd2515_backlight_set_screen_off(int off) {
     }
     if (off) {
         uint64_t grace = 0;
-        nanoseconds_to_absolutetime(800000000ULL, &grace);
+        nanoseconds_to_absolutetime(250000000ULL, &grace);
         gManualOffUntil = mach_absolute_time() + grace;
     } else {
         gManualOffUntil = 0;

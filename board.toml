@@ -249,7 +249,7 @@ artwork-display-gamut = "sRGB"
 
 [adt.product.u32]
 thin-bezel = 1
-display-corner-radius = 72
+display-corner-radius = 120
 builtin-battery = 1
 
 [adt.buttons.string]

@@ -1179,9 +1179,14 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
         (type == 96 || type == 115 || type == 387 || type == 423 || type == 574));
     if (firstSeen || alwaysLogSet || (!expectedUnsupported && (rc == EOPNOTSUPP || rc == EINVAL) && gNet.ioctlErrLogCnt < 48u)) {
         if (!firstSeen && !alwaysLogSet) gNet.ioctlErrLogCnt++;
-        sm8845_usbcon_printf("[wifi-net] a80211 %s %c type=%d len=%u->%u val=%d rc=%d\r\n",
-                             rq.req_kernel ? "uc" : "io", isSet ? 'S' : 'G',
-                             type, inLen, rq.req_len, rq.req_val, rc);
+        if (!isSet && type == kPower) {
+            sm8845_usbcon_printf("[wifi-net] a80211 %s G type=19 len=%u->%u pwrOn=%u raw=%u rc=%d\r\n",
+                                 rq.req_kernel ? "uc" : "io", inLen, rq.req_len, w[2], rawState, rc);
+        } else {
+            sm8845_usbcon_printf("[wifi-net] a80211 %s %c type=%d len=%u->%u val=%d rc=%d\r\n",
+                                 rq.req_kernel ? "uc" : "io", isSet ? 'S' : 'G',
+                                 type, inLen, rq.req_len, rq.req_val, rc);
+        }
     }
 
     memset(outp, 0, sizeof(Out));

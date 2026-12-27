@@ -4,7 +4,8 @@
  #define ZONE_MAP_MAX            (8ULL << 30)
 -#define ZONE_MAP_VA_SIZE        (24ULL << 30)
 +/* OPD2515: preserve the stock layout on the 6 GiB fallback. For the
-+ * 10 GiB window, leave an additional 8 GiB for physmap and compressor.
++ * 10 GiB window, shrink zones from 24 GiB to 12 GiB (+12 GiB VA headroom
++ * for physmap, compressor, and metadata beyond the ~3 MiB left at 6 GiB).
 + * Use one value for metadata, range placement and all zone submaps. */
 +static SECURITY_READ_ONLY_LATE(vm_size_t) opd_zone_va_bytes = (24ULL << 30);
 +#define ZONE_MAP_VA_SIZE        opd_zone_va_bytes
@@ -15,14 +16,19 @@
  {
 +#if !XNU_PLATFORM_MacOSX
 +	if (PAGE_SIZE == 4096 && sane_size > (8ULL << 30)) {
-+		opd_zone_va_bytes = (16ULL << 30);
++		opd_zone_va_bytes = (12ULL << 30);
 +	}
 +#endif
  	vm_size_t zsize;
-@@ -10138,3 +10147,5 @@
+@@ -10138,3 +10147,10 @@
   */
 -KMEM_RANGE_REGISTER_STATIC(zones, &zone_map_range, ZONE_MAP_VA_SIZE);
 +KMEM_RANGE_REGISTER_DYNAMIC(zones, &zone_map_range, ^{
++#if !XNU_PLATFORM_MacOSX
++	if (PAGE_SIZE == 4096 && sane_size > (8ULL << 30)) {
++		return (vm_map_size_t)(12ULL << 30);
++	}
++#endif
 +	return (vm_map_size_t)ZONE_MAP_VA_SIZE;
 +});
  KMEM_RANGE_REGISTER_DYNAMIC(zone_meta, &zone_info.zi_meta_range, ^{

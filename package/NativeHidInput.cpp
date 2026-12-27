@@ -96,8 +96,8 @@ static void install(IORegistryEntry *) {}
 #else
 enum {kSlots=256,kDispatch=198,kGetType=18,kGetInteger=23,kSetInteger=24,kGetFixed=25,kContacts=256};
 enum : uint32_t {kDigitizer=11,kX=0xB0000,kY=0xB0001,kIndex=0xB0005,kMask=0xB0007,kTouch=0xB0009,kMaskTouch=2,kFromEdgeTip=0x800};
-// 48 panel pixels of 1680 x 2520 (OPPO Pad Mini OPD2515 portrait panel), in the driver's normalised IOFixed coordinates.
-static const int32_t kEdgeX=48*65536/1680,kEdgeY=48*65536/2520;
+// 96 panel pixels of 1680 x 2520 (OPPO Pad Mini OPD2515 curved-corner portrait panel), in the driver's normalised IOFixed coordinates.
+static const int32_t kEdgeX=96*65536/1680,kEdgeY=96*65536/2520;
 #if __has_feature(ptrauth_calls)
 static void (*originalDispatch)(IOService *,OSObject *,IOOptionBits);
 #else

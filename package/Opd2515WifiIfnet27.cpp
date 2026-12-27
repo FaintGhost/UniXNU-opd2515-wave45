@@ -57,6 +57,7 @@ extern "C" {
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 void opd2515_wifi_get_mac(uint8_t out[6]);
 int  opd2515_wifi_kev_post(struct kev_msg *msg) __asm__("_kev_post_msg");
+void proc_selfname(void *buf, int size);
 void opd2515_wifi_ifnet27_ctors(void) __asm__("__GLOBAL__sub_I_Opd2515WifiIfnet27.cpp");
 void opd2515_wifi_ifnet27_static_init(void);
 }
@@ -113,6 +114,11 @@ public:
             client->detach(this);
             client->release();
             return kIOReturnError;
+        }
+        static uint32_t sStackOpens = 0;
+        if (sStackOpens < 4u) {
+            ++sStackOpens;
+            sm8845_usbcon_printf("[wifi-if27] IONetworkStack opened (type=%u)\r\n", unsigned(type));
         }
         *handler = client;
         return kIOReturnSuccess;
@@ -313,8 +319,11 @@ void publishWifiRegistry() {
     if (IONetworkStack *stack = OSTypeAlloc(IONetworkStack)) {
         if (!stack->init()) {
             stack->release();
-        } else if (publishChild(stack, platform, "IONetworkStack")) {
-            stack->release();
+        } else {
+            stack->setProperty("NativeSandboxGrantProcess", "*");
+            if (publishChild(stack, platform, "IONetworkStack")) {
+                stack->release();
+            }
         }
         // publishChild() already releases stack on failure.
     }
@@ -331,6 +340,7 @@ void publishWifiRegistry() {
         macData->release();
     }
     ctrl->setProperty("IOBuiltin", true);
+    ctrl->setProperty("NativeSandboxGrantProcess", "*");
     ctrl = static_cast<IO80211Controller *>(publishChild(ctrl, platform, "Opd2515WLANController"));
     if (!ctrl) {
         wlan->release();
@@ -350,6 +360,7 @@ void publishWifiRegistry() {
     wlan->setProperty("IOBuiltin", true);
     wlan->setProperty("IOPrimaryInterface", true);
     wlan->setProperty("IO80211InterfaceRole", "Infrastructure");
+    wlan->setProperty("NativeSandboxGrantProcess", "*");
     if (publishChild(wlan, ctrl, "Opd2515WLAN")) {
         wlan->release();
         gController = ctrl; // kept retained for optional awdl0 child
@@ -379,10 +390,57 @@ void publishAwdlRegistry() {
     }
     awdl->setProperty("IOBuiltin", true);
     awdl->setProperty("IO80211InterfaceRole", "AWDL");
+    awdl->setProperty("NativeSandboxGrantProcess", "*");
     if (publishChild(awdl, gController, "Opd2515AWDL")) {
         awdl->release();
         gAwdl.published = true;
     }
+}
+
+volatile uint32_t gQuietProbeStarted = 0;
+
+void logIokitBusyOnce() {
+    IOService *root = IOService::getServiceRoot();
+    if (!root) return;
+    const UInt32 busy = root->getBusyState();
+    if (!busy) {
+        sm8845_usbcon_printf("[wifi-if27] IOKit is quiet\r\n");
+        return;
+    }
+    char line[140];
+    int at = snprintf(line, sizeof(line), "[wifi-if27] IOKit busy=%u:", static_cast<unsigned>(busy));
+    unsigned shown = 0;
+    if (IORegistryIterator *it = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively)) {
+        while (OSObject *o = it->getNextObject()) {
+            IOService *svc = OSDynamicCast(IOService, o);
+            if (!svc || !svc->getBusyState()) continue;
+            bool busyChild = false;
+            if (OSIterator *ch = svc->getChildIterator(gIOServicePlane)) {
+                while (OSObject *c = ch->getNextObject()) {
+                    IOService *cs = OSDynamicCast(IOService, c);
+                    if (cs && cs->getBusyState()) { busyChild = true; break; }
+                }
+                ch->release();
+            }
+            if (busyChild) continue;
+            if (at < static_cast<int>(sizeof(line)) - 4) {
+                at += snprintf(line + at, sizeof(line) - at, " %s(%s)",
+                               svc->getName(), svc->getMetaClass()->getClassName());
+            }
+            if (++shown >= 6u) break;
+        }
+        it->release();
+    }
+    sm8845_usbcon_printf("%s\r\n", line);
+}
+
+void iokitQuietProbeThread(void *, wait_result_t) {
+    static const uint32_t kDelaysMs[] = { 5000u, 10000u, 15000u };
+    for (unsigned i = 0; i < 3u; ++i) {
+        IOSleep(kDelaysMs[i]);
+        logIokitBusyOnce();
+    }
+    thread_terminate(current_thread());
 }
 
 } // namespace
@@ -594,9 +652,25 @@ IOReturn IO80211Interface::newUserClient(task_t task, void *security, UInt32 typ
     if (!handler) return kIOReturnBadArgument;
     *handler = nullptr;
     if (type) return kIOReturnUnsupported;
-    if (!security || IOUserClient::clientHasPrivilege(security, kIOClientPrivilegeAdministrator)
-        != kIOReturnSuccess) {
-        sm8845_usbcon_printf("[wifi-if27] api open refused (privilege)\r\n");
+    char pname[32] = {};
+    proc_selfname(pname, sizeof(pname));
+    pname[sizeof(pname) - 1] = '\0';
+    bool allowed = security &&
+        (IOUserClient::clientHasPrivilege(security, kIOClientPrivilegeAdministrator) == kIOReturnSuccess);
+    if (!allowed && security) {
+        static const char *const kSystemWifiProcs[] = {
+            "wifid", "wifip2pd", "airportd", "sharingd",
+            "configd", "WirelessRadioMan", "Preferences", "SpringBoard",
+        };
+        for (size_t i = 0; i < sizeof(kSystemWifiProcs) / sizeof(kSystemWifiProcs[0]); ++i) {
+            if (strcmp(pname, kSystemWifiProcs[i]) == 0) {
+                allowed = true;
+                break;
+            }
+        }
+    }
+    if (!allowed) {
+        sm8845_usbcon_printf("[wifi-if27] api open refused (privilege) proc=%s\r\n", pname);
         return kIOReturnNotPrivileged;
     }
     auto *client = OSTypeAlloc(IO80211APIUserClient);
@@ -613,7 +687,7 @@ IOReturn IO80211Interface::newUserClient(task_t task, void *security, UInt32 typ
     const bool peer = OSDynamicCast(IO80211P2PInterface, this) != nullptr;
     if (!peer) opd2515_wifi_net_on_client_opened();
     *handler = client;
-    sm8845_usbcon_printf("[wifi-if27] api open peer=%u\r\n", unsigned(peer));
+    sm8845_usbcon_printf("[wifi-if27] api open peer=%u proc=%s\r\n", unsigned(peer), pname);
     return kIOReturnSuccess;
 }
 
@@ -716,6 +790,12 @@ void *opd2515_ethernet_ifnet(void) {
 void opd2515_ethernet_publish_ready(void) {
     publishWifiRegistry();
     if (gAwdl.attached) publishAwdlRegistry();
+    if (__atomic_exchange_n(&gQuietProbeStarted, 1u, __ATOMIC_ACQ_REL) == 0u) {
+        thread_t th = nullptr;
+        if (kernel_thread_start(iokitQuietProbeThread, nullptr, &th) == KERN_SUCCESS) {
+            thread_deallocate(th);
+        }
+    }
 }
 
 bool opd2515_ethernet_awdl_attach(int (*output)(void *mbuf),

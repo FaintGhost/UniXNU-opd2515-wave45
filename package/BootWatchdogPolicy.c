@@ -51,7 +51,7 @@ static const char auth_lite_jobs[]=
  "com.apple.findmy.findmybeaconingd,com.apple.familycircled,com.apple.financed,com.apple.softwareupdateservicesd,"
  "com.apple.ndoagent,com.apple.biomesyncd,com.apple.eyereliefd,"
  "com.apple.fairplayd.A2,com.apple.passd,com.apple.mobile.obliteration,com.apple.coreduetd,"
- "com.apple.aonsensed,com.apple.fskit.fskitd,com.apple.seputil,"
+ "com.apple.aonsensed,com.apple.seputil,"
  "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
  "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd";
 // The board's always-on switches (pexpert/gen/bootargs.c reads them after the command line, which wins), so the boot loader's line,
@@ -129,6 +129,100 @@ static int append_job_state(const char **cursor,int disabled) {
 
 static int append_job(const char **cursor) {return append_job_state(cursor,1);}
 
+static const char zh_locale_plist[] =
+ "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+ "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+ "<plist version=\"1.0\"><dict>\n"
+ "<key>AppleLanguages</key><array><string>zh-Hans-CN</string><string>en</string></array>\n"
+ "<key>AppleLocale</key><string>zh_CN</string>\n"
+ "<key>CAEnableDeepFramebuffer</key><false/>\n"
+ "<key>CAEnableFramebufferCompression</key><false/>\n"
+ "<key>CAEnableIOSurfaceCompression</key><false/>\n"
+ "</dict></plist>\n";
+
+// One-shot default locale initializer: seeds Simplified Chinese (zh-Hans-CN / zh_CN) on first boot
+// of a fresh or unseeded Data store. A marker file keeps later user language choices untouched.
+static int opd2515_init_zh_hans_locale(proc_t p, uint64_t scratch) {
+ int locale_zh = 1;
+ PE_parse_boot_argn("locale-zh", &locale_zh, sizeof(locale_zh));
+ if (locale_zh != 1) return 0;
+
+ const char *marker = "/private/var/ngpu/locale-zh-hans-1";
+ int32_t result = 0;
+ int err = copyout(marker, scratch, strlen(marker) + 1);
+ if (err) return err;
+ struct open_args ck = {.path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0};
+ if (open(p, &ck, &result) == 0) {
+  struct close_args cl = {.fd = result};
+  (void)sys_close(p, &cl, &result);
+  return 0;
+ }
+
+ static const char *const dirs[] = {
+  "/private/var/mobile",
+  "/private/var/mobile/Library",
+  "/private/var/mobile/Library/Preferences",
+  "/private/var/ngpu",
+ };
+ for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
+  err = copyout(dirs[i], scratch, strlen(dirs[i]) + 1);
+  if (err) return err;
+  struct mkdir_args md = {.path = scratch, .mode = 0755};
+  err = mkdir(p, &md, &result);
+  if (err && err != EEXIST) return err;
+ }
+
+ const char *prefs = "/private/var/mobile/Library/Preferences/.GlobalPreferences.plist";
+ err = copyout(prefs, scratch, strlen(prefs) + 1);
+ if (err) return err;
+ struct open_args op = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
+ err = open(p, &op, &result);
+ if (err) return err;
+ int fd = result;
+ const size_t total = strlen(zh_locale_plist);
+ for (size_t sent = 0; sent < total;) {
+  size_t piece = total - sent < 0x1f0 ? total - sent : 0x1f0;
+  if ((err = copyout(zh_locale_plist + sent, scratch + 0x200, piece))) break;
+  struct write_args wr = {.fd = fd, .cbuf = scratch + 0x200, .nbyte = piece};
+  user_ssize_t written = 0;
+  if ((err = write(p, &wr, &written))) break;
+  if (written != (user_ssize_t)piece) { err = EIO; break; }
+  sent += piece;
+ }
+ if (!err) {
+  struct fchown_args own = {.fd = fd, .uid = 501, .gid = 501};
+  err = fchown(p, &own, &result);
+ }
+ if (!err) {
+  struct fchmod_args mod = {.fd = fd, .mode = 0644};
+  err = fchmod(p, &mod, &result);
+ }
+ if (!err) {
+  struct fsync_args sy = {.fd = fd};
+  err = fsync(p, &sy, &result);
+ }
+ {
+  struct close_args cl = {.fd = fd};
+  int cerr = sys_close(p, &cl, &result);
+  if (!err) err = cerr;
+ }
+ if (!err) {
+  err = copyout(marker, scratch, strlen(marker) + 1);
+  if (!err) {
+   struct open_args mk = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, .mode = 0644};
+   err = open(p, &mk, &result);
+   if (!err) {
+    struct close_args cl = {.fd = result};
+    err = sys_close(p, &cl, &result);
+   } else if (err == EEXIST) {
+    err = 0;
+   }
+  }
+ }
+ printf("opd2515 locale init (zh-Hans-CN): %d\n", err);
+ return err;
+}
+
 int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  proc_t p=process;
  int enabled=0,error=0,fd=-1;int32_t result=0;
@@ -149,6 +243,7 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
   return error;
  }
  if(setup==1)printf("sheng setup flags reset: Hello page on this boot\n");
+ (void)opd2515_init_zh_hans_locale(p, scratch);
  if(!enabled && !jobs[0] && !enable_jobs[0] && !lite)return 0;
  policy[0]=0;strlcat(policy,policy_head,sizeof(policy));
  if(enabled)strlcat(policy,policy_watchdogd,sizeof(policy));
