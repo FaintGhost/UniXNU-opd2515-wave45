@@ -47,3 +47,4 @@ csops-entitlements-teamid.patch
 vm-apple-protect-decrypt-err.patch
 opd2515-high-memory-zone-va.patch
 opd2515-ui-exit-status.patch
+opd2515-ca-async.patch
