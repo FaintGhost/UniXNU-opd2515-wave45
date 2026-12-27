@@ -101,6 +101,8 @@ extern volatile unsigned boot_progress_banner_rows __attribute__((weak_import));
 extern char boot_progress_ext[8][48] __attribute__((weak_import));
 extern char boot_progress_ext_wide[2][112] __attribute__((weak_import));
 extern char boot_progress_panic_text[2048] __attribute__((weak_import));
+extern volatile uint64_t native_ram_block_resident_bytes __attribute__((weak_import));
+extern volatile uint64_t native_ram_block_failures __attribute__((weak_import));
 extern volatile uint32_t native_data_persist_state __attribute__((weak_import));
 extern volatile uint32_t native_data_persist_header __attribute__((weak_import));
 extern volatile uint32_t native_data_persist_gpt __attribute__((weak_import));
@@ -766,6 +768,11 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     at = put(out, at, cap, "[data]", 8);
     at = put(out, at, cap, row, sizeof row);
     // Disk requests (count/MiB/ms, gate wait, longest in us), synchronize (count/ms/bitmap blocks, timer-started), store commands.
+    if (&native_ram_block_resident_bytes && &native_ram_block_failures) {
+      snprintf(row, sizeof row, "RamBlock resident=%llu failures=%llu",
+               (unsigned long long)native_ram_block_resident_bytes, (unsigned long long)native_ram_block_failures);
+      at = put(out, at, cap, row, sizeof row);
+    }
     if (&native_data_io_reads && &native_data_write_back) {
       uint64_t f = 0; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f)); if (!f) f = 19200000;
 #define BL_MS(t) ((unsigned long long)boot_mach_ms(t))

@@ -1,22 +1,26 @@
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -2353,2 +2353,19 @@
+@@ -2353,2 +2353,23 @@
  	exitval = p->p_xstat;
-+	/* Only fixed UI service labels and wait status. No user paths or payloads. */
-+	if (exitval != 0) {
++	/* Fixed service labels and numeric exit metadata only. */
++	{
 +		extern void sm8845_usbcon_printf(const char *, ...) __printflike(1, 2);
-+		const char *label = NULL;
-+		if (strcmp(p->p_comm, "DocumentsApp") == 0 || strcmp(p->p_comm, "Files") == 0) {
-+			label = "Files";
-+		} else if (strcmp(p->p_comm, "fileproviderd") == 0) {
-+			label = "fileproviderd";
-+		} else if (strcmp(p->p_comm, "iconservicesagen") == 0 || strcmp(p->p_comm, "iconservicesagent") == 0) {
-+			label = "iconservicesagent";
-+		} else if (strcmp(p->p_comm, "iconservicesd") == 0) {
-+			label = "iconservicesd";
-+		}
-+		if (label) {
-+			sm8845_usbcon_printf("[ui-exit] %s status=0x%x\r\n", label, (unsigned)exitval);
++		static const char *const ui[] = {
++			"Preferences", "Settings", "SpringBoard", "backboardd", "runningboardd",
++			"WindowServer", "frontboardd", "configd", "cfprefsd", "ReportCrash",
++			"DocumentsApp", "Files", "fileproviderd", "iconservicesagen", "iconservicesd"
++		};
++		for (unsigned i = 0; i < sizeof(ui) / sizeof(ui[0]); ++i) {
++			if (strcmp(p->p_comm, ui[i]) != 0) {
++				continue;
++			}
++			os_reason_t why = p->p_exit_reason;
++			sm8845_usbcon_printf("[ui-exit] %s pid=%d status=0x%x ns=%u code=0x%llx tick=%llu\r\n",
++			    ui[i], (int)pid, (unsigned)exitval,
++			    why ? (unsigned)why->osr_namespace : 0u,
++			    why ? (unsigned long long)why->osr_code : 0ULL,
++			    (unsigned long long)mach_absolute_time());
++			break;
 +		}
 +	}
  	KERNEL_DEBUG_CONSTANT_IST(KDEBUG_COMMON,

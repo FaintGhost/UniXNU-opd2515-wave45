@@ -25,7 +25,7 @@ index f8c6619..2d7bb4e 100644
 +    IOFree(big.page, entries * sizeof(uint8_t *));
 +    big = {};
 +    isBig = false;
-+    IOLog("NativeRamBlock: kept store untouched, volatile Data enabled (1 GiB resident limit)\n");
++    IOLog("NativeRamBlock: kept store untouched, volatile Data enabled (2 GiB resident limit)\n");
 +  }
    void attachStore() {
      if (!gate) return;
@@ -45,7 +45,7 @@ index f8c6619..2d7bb4e 100644
 -      uint8_t *allocate(){return static_cast<uint8_t *>(IOMallocZero(4096));}
 +      const RamSparseDisk &disk;
 +      uint8_t *allocate(){
-+        if (disk.bytes > 0x80000000ULL && disk.resident >= (1ULL << 30)) return nullptr;
++        if (disk.bytes > 0x80000000ULL && disk.resident >= (2ULL << 30)) return nullptr;
 +        return static_cast<uint8_t *>(IOMallocZero(4096));
 +      }
        uint64_t read(uint64_t at,void *p,uint64_t n){return buffer->readBytes(at,p,n);}
