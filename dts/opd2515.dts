@@ -33,6 +33,14 @@
             no-map;
         };
     };
+
+    // Export /arm-io/wlan in the static ADT before launchd evaluates com.apple.wifid's
+    // _LimitLoadToDeviceTree: ['wlan', 'marconi-wifi', ...] condition.
+    wlan {
+        compatible = "qcom,wcn7750";
+        unixnu,adt-name = "wlan";
+        status = "okay";
+    };
 };
 
 &ufs {

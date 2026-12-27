@@ -655,6 +655,19 @@ IOReturn IO80211Interface::newUserClient(task_t task, void *security, UInt32 typ
     char pname[32] = {};
     proc_selfname(pname, sizeof(pname));
     pname[sizeof(pname) - 1] = '\0';
+    const bool peer = OSDynamicCast(IO80211P2PInterface, this) != nullptr;
+#if !defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX
+    // Match proven liuqin-ipados27 (24A446): force wifid/configd onto the BSD SIOCGA80211/SIOCSA80211 ioctl path.
+    if (!peer) {
+        static uint32_t sEn0UcRefused = 0;
+        if (sEn0UcRefused < 6u) {
+            ++sEn0UcRefused;
+            sm8845_usbcon_printf("[wifi-if27] en0 uc type=%u proc=%s -> kIOReturnUnsupported (BSD ioctl path)\r\n",
+                                 unsigned(type), pname);
+        }
+        return kIOReturnUnsupported;
+    }
+#endif
     bool allowed = security &&
         (IOUserClient::clientHasPrivilege(security, kIOClientPrivilegeAdministrator) == kIOReturnSuccess);
     if (!allowed && security) {
@@ -684,7 +697,6 @@ IOReturn IO80211Interface::newUserClient(task_t task, void *security, UInt32 typ
         client->release();
         return kIOReturnNotReady;
     }
-    const bool peer = OSDynamicCast(IO80211P2PInterface, this) != nullptr;
     if (!peer) opd2515_wifi_net_on_client_opened();
     *handler = client;
     sm8845_usbcon_printf("[wifi-if27] api open peer=%u proc=%s\r\n", unsigned(peer), pname);
@@ -692,6 +704,29 @@ IOReturn IO80211Interface::newUserClient(task_t task, void *security, UInt32 typ
 }
 
 extern "C" {
+
+void opd2515_wifi_publish_dt_mac(const uint8_t mac[6]) {
+    if (!mac) return;
+    if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+        chosen->setProperty("mac-address-wifi0", const_cast<uint8_t *>(mac), 6u);
+        chosen->release();
+    }
+    if (IORegistryEntry *wlan = IORegistryEntry::fromPath("/arm-io/wlan", gIODTPlane)) {
+        wlan->setProperty("local-mac-address", const_cast<uint8_t *>(mac), 6u);
+        wlan->release();
+    } else {
+        static uint32_t sWarned = 0;
+        if (!sWarned) {
+            sWarned = 1u;
+            sm8845_usbcon_printf("[wifi-if27] WARNING: /arm-io/wlan not found in IODeviceTree\r\n");
+        }
+    }
+}
+
+void opd2515_wifi_publish_early_dt_mac(void) {
+    ensureWifiMac();
+    opd2515_wifi_publish_dt_mac(gWifi.mac);
+}
 
 void opd2515_wifi_ifnet27_static_init(void) {
     if (__atomic_exchange_n(&gMetaRegistered, 1u, __ATOMIC_ACQ_REL) != 0u) return;
@@ -717,6 +752,7 @@ bool opd2515_ethernet_wifi_attach(int (*output)(void *mbuf),
                                   int (*kernelRequest)(unsigned long, void *, void *, uint32_t)) {
     if (gWifi.attached) return true;
     ensureWifiMac();
+    opd2515_wifi_publish_dt_mac(gWifi.mac);
     __atomic_store_n(&gWifi.output, output, __ATOMIC_RELEASE);
     __atomic_store_n(&gWifi.ioctl, request, __ATOMIC_RELEASE);
     __atomic_store_n(&gWifi.kreq, kernelRequest, __ATOMIC_RELEASE);

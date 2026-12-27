@@ -3381,10 +3381,12 @@ extern "C" void opd2515_stage6_autostart_mic(void) {
     (void)launchMicLive();
 }
 
+extern "C" void opd2515_wifi_publish_early_dt_mac(void);
 extern "C" void opd2515_stage6_init(void) {
     static bool sInit = false;
     if (sInit) return;
     sInit = true;
+    opd2515_wifi_publish_early_dt_mac();
     gQmiRing = static_cast<QmiRxSlot *>(IOMallocData(sizeof(QmiRxSlot) * kQmiRingCap));
     if (gQmiRing) memset(gQmiRing, 0, sizeof(QmiRxSlot) * kQmiRingCap);
     gQmiLock = IOSimpleLockAlloc();

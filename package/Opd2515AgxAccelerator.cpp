@@ -4216,20 +4216,38 @@ AGXAccelerator::newUserClient(task_t owningTask, void * securityID, UInt32 type,
 	}
 	if (client != 0 && type == kAGXOpenType && handler != NULL && owningTask != kernel_task) {
 		char who[33] = {};
+		uint32_t deny_icon =
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+		    0;
+#else
+		    1;
+#endif
+		(void)PE_parse_boot_argn("iceagx_deny_icon", &deny_icon, sizeof(deny_icon));
 
 		proc_selfname(who, sizeof(who));
-		listed = agx_client_listed(who);
-		if (!listed) {
-			static volatile SInt32 agx_unlisted;
-			SInt32 n = OSIncrementAtomic(&agx_unlisted);
-
-			/* the first 32, then every 256th with the count */
-			if (n < 32) {
-				IOLog("agx: %s: not on iceagx_clients: no device\n", who);
-			} else if ((n & 255) == 0) {
-				IOLog("agx: %s: not on iceagx_clients: no device (%d refused so far)\n", who, (int)n + 1);
+		if (deny_icon != 0 &&
+		    (strcmp(who, "iconservicesagent") == 0 || strcmp(who, "iconservicesagen") == 0)) {
+			static volatile SInt32 agx_icon_denied;
+			SInt32 n = OSIncrementAtomic(&agx_icon_denied);
+			if (n < 4) {
+				IOLog("agx: %s: refused Metal device (iceagx_deny_icon=1, CPU icon rendering)\n", who);
 			}
-			r = kIOReturnBusy;      /* (as no free GPU space: mount's answer) */
+			listed = false;
+			r = kIOReturnBusy;
+		} else {
+			listed = agx_client_listed(who);
+			if (!listed) {
+				static volatile SInt32 agx_unlisted;
+				SInt32 n = OSIncrementAtomic(&agx_unlisted);
+
+				/* the first 32, then every 256th with the count */
+				if (n < 32) {
+					IOLog("agx: %s: not on iceagx_clients: no device\n", who);
+				} else if ((n & 255) == 0) {
+					IOLog("agx: %s: not on iceagx_clients: no device (%d refused so far)\n", who, (int)n + 1);
+				}
+				r = kIOReturnBusy;      /* (as no free GPU space: mount's answer) */
+			}
 		}
 	}
 	if (client != 0 && type == kAGXOpenType && handler != NULL && listed) {

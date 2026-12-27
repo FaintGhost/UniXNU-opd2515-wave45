@@ -16,6 +16,7 @@ extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidInput.cpp");
 extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
+extern "C" IOService *native_hid_sensor_allocate(void);
 extern "C" {
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 volatile uint32_t native_hid_stage,native_hid_resource_found;
@@ -246,6 +247,12 @@ void native_hid_input_probe(void) {
                         IOService *touch=native_hid_touch_allocate();
                         bool touchStarted=touch && touch->metaCast("IOHIDDevice") && touch->init() && touch->attach(resource) && touch->start(resource);
                         if(!touchStarted && touch){touch->detach(resource);OSSafeReleaseNULL(touch);}
+                    }
+                    if(started) {
+                        // Dedicated motion-sensor IOHIDDevice (PrimaryUsagePage=0x20, PrimaryUsage=0x73, never overwritten by digitizerPairGuard).
+                        IOService *sensor=native_hid_sensor_allocate();
+                        bool sensorStarted=sensor && sensor->metaCast("IOHIDDevice") && sensor->init() && sensor->attach(resource) && sensor->start(resource);
+                        if(!sensorStarted && sensor){sensor->detach(resource);OSSafeReleaseNULL(sensor);}
                     }
                     // The offline devices live for this bounded boot. Its
                     // service attachment and timer remain genuine live objects.

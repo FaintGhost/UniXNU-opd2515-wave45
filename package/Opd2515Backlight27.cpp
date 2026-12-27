@@ -17,6 +17,7 @@
 extern "C" {
 kern_return_t OSKextLoadKextWithIdentifier(const char *);
 void opd2515_dpu_set_backlight(int pct);
+void opd2515_dpu_set_backlight_raw_dbv(uint32_t level);
 int opd2515_dpu_get_backlight_pct(void);
 void opd2515_backlight_publish(int pct);
 void opd2515_backlight27_probe(void);
@@ -46,23 +47,24 @@ void screenTransitionWork(thread_call_param_t, thread_call_param_t) {
         IOLockUnlock(gLock);
         if (want != 0 && want != 1) break;
         if (want == 1) {
-            // Smooth ~224 ms OLED fade-out before DCS 0x28/0x10/ULPS, immediately abortable on wake.
+            // Smooth ~288 ms Gamma-2.0 OLED fade-out down to DBV 0 using raw DCS 0x51 writes
+            // so gLastPct and gBlCurPct are never clobbered before wake restoration.
             bool aborted = false;
             if (__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) == 0u) {
-                for (int i = 15; i >= 1; --i) {
+                const uint32_t startDbv = opd2515_bl::dbv(startPct);
+                for (int i = 23; i >= 0; --i) {
                     IOLockLock(gLock);
                     const bool wakePending = (gPendingOff == 0);
                     const int restorePct = gLastPct > 0 ? gLastPct : 55;
                     IOLockUnlock(gLock);
                     if (wakePending) {
-                        opd2515_dpu_set_backlight(restorePct);
+                        opd2515_dpu_set_backlight_raw_dbv(opd2515_bl::dbv(restorePct));
                         aborted = true;
                         break;
                     }
-                    const int stepPct = (startPct * i) / 16;
-                    if (stepPct < 1) break;
-                    opd2515_dpu_set_backlight(stepPct);
-                    IOSleep(14);
+                    const uint32_t dbv = (startDbv * static_cast<uint32_t>(i) * static_cast<uint32_t>(i)) / (24u * 24u);
+                    opd2515_dpu_set_backlight_raw_dbv(dbv);
+                    IOSleep(12);
                 }
             }
             if (aborted) continue;

@@ -14,7 +14,7 @@ import tempfile
 CACHE = "xpc/launchd.plist"
 ENVIRONMENT = {
     "com.apple.iconservices.iconservicesagent": {
-        "FORCE_SOFTWARE_RENDERER": "0",
+        "FORCE_SOFTWARE_RENDERER": "1",
         "CI_ENABLE_METAL_GPU": "0",
     }
 }

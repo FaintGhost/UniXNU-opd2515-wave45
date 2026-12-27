@@ -8,7 +8,7 @@
 +		static const char *const ui[] = {
 +			"Preferences", "Settings", "SpringBoard", "backboardd", "runningboardd",
 +			"WindowServer", "frontboardd", "configd", "cfprefsd", "ReportCrash",
-+			"DocumentsApp", "Files", "fileproviderd", "iconservicesagen", "iconservicesd"
++			"DocumentsApp", "Files", "fileproviderd", "iconservicesagen", "iconservicesd", "wifid"
 +		};
 +		for (unsigned i = 0; i < sizeof(ui) / sizeof(ui[0]); ++i) {
 +			if (strcmp(p->p_comm, ui[i]) != 0) {
@@ -24,3 +24,63 @@
 +		}
 +	}
  	KERNEL_DEBUG_CONSTANT_IST(KDEBUG_COMMON,
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -94,6 +94,9 @@
+ #include <string.h>
+ 
+ #include <pexpert/pexpert.h>
++#if __arm64__
++#include <arm/thread.h>
++#endif
+ 
+ #include <os/log.h>
+ #include <os/system_event_log.h>
+@@ -101,6 +104,11 @@
+ #include <libkern/coreanalytics/coreanalytics.h>
+ 
+ #include <sys/code_signing.h> /* for developer mode state */
++#include <vm/vm_protos.h>
++#ifdef MACH_BSD
++extern int proc_pid(struct proc *);
++extern void sm8845_usbcon_printf(const char *, ...) __printflike(1, 2);
++#endif
+ 
+ bool panic_on_exception_triage = false;
+ 
+@@ -957,5 +965,35 @@
+ 		/* Note this may consume control flow if it decides the exception is unrecoverable. */
+ 		maybe_unrecoverable_exception_triage(exception, code);
+ 	}
++#ifdef MACH_BSD
++	{
++		void *ui_bp = get_bsdtask_info(task);
++		if (ui_bp != NULL) {
++			static uint32_t ui_exc_logs = 0;
++			const char *ui_name = proc_best_name(ui_bp);
++			if (ui_exc_logs < 16 &&
++			    (strcmp(ui_name, "Files") == 0 ||
++			     strcmp(ui_name, "Preferences") == 0 ||
++			     strcmp(ui_name, "DocumentsApp") == 0 ||
++			     strcmp(ui_name, "fileproviderd") == 0 ||
++			     strcmp(ui_name, "iconservicesagen") == 0 ||
++			     strcmp(ui_name, "iconservicesagent") == 0 ||
++			     strcmp(ui_name, "wifid") == 0)) {
++#if __arm64__
++				arm_saved_state_t *ui_ss = find_user_regs(thread);
++				if (ui_ss != NULL) {
++					os_atomic_inc(&ui_exc_logs, relaxed);
++					sm8845_usbcon_printf("[ui-exc] %s[%d] exc=%d code=0x%llx pc=0x%llx lr=0x%llx far=0x%llx\r\n",
++					    ui_name, proc_pid(ui_bp), exception,
++					    (unsigned long long)(codeCnt > 0 ? code[0] : 0),
++					    (unsigned long long)get_saved_state_pc(ui_ss),
++					    (unsigned long long)get_saved_state_lr(ui_ss),
++					    (unsigned long long)get_saved_state_far(ui_ss));
++				}
++#endif /* __arm64__ */
++			}
++		}
++	}
++#endif /* MACH_BSD */
+ 	return exception_triage_thread(exception, code, codeCnt, thread);
+ }

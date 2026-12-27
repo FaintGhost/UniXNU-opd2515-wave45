@@ -23,6 +23,7 @@
 #include <ptrauth.h>
 #endif
 extern "C" void native_hid_input_observed(unsigned,int);
+extern "C" void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 extern "C" void native_hid_live_checkpoint(IOService *);
 extern "C" bool native_hid_input_requested(void);
 extern "C" void native_touch_set_sink(void (*)(void *), void *) __attribute__((weak_import));
@@ -139,7 +140,11 @@ static bool mark(void *child) {
         const int32_t x=call<int32_t,uint32_t,IOOptionBits>(child,kGetFixed,kDivGetFixed,kX,0),y=call<int32_t,uint32_t,IOOptionBits>(child,kGetFixed,kDivGetFixed,kY,0);
         fromEdge[index]=x<kEdgeX || x>65536-kEdgeX || y<kEdgeY || y>65536-kEdgeY;
         native_touch_edge_stats[1]=native_touch_edge_stats[1]+1;
-        if(fromEdge[index])native_touch_edge_stats[2]=native_touch_edge_stats[2]+1;
+        if(fromEdge[index]) {
+            const uint32_t ec=native_touch_edge_stats[2]+1;
+            native_touch_edge_stats[2]=ec;
+            if(ec<=8)sm8845_usbcon_printf("[touch-edge] #%u idx=%u x=%d y=%d mask=0x%x\r\n",ec,index,x,y,mask);
+        }
     }
     const bool edged=fromEdge[index];
     if(edged)call<void,uint32_t,int32_t,IOOptionBits>(child,kSetInteger,kDivSetInteger,kMask,(int32_t)(mask|kFromEdgeTip),0);
@@ -266,6 +271,7 @@ class NativeHidInput : public IOHIDDevice {
     // The digitizer is a separate service from the keyboard: backboardd matches digitizers by primary usage page/usage
     // (Digitizer/Touch Screen) and the Built-In flag, which a combined keyboard-first descriptor would not provide.
     bool touchOnly=false;
+    bool sensorOnly=false;
     bool eventDriverFound=false;
     IOReturn submitReport(IOMemoryDescriptor *report) {
 #if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
@@ -396,7 +402,9 @@ class NativeHidInput : public IOHIDDevice {
             static_cast<unsigned char>(s->gz & 0xff), static_cast<unsigned char>((s->gz >> 8) & 0xff),
         };
         if(IOBufferMemoryDescriptor *buf=IOBufferMemoryDescriptor::withBytes(accelRep,sizeof(accelRep),kIODirectionNone)) {
-            (void)self->submitReport(buf);
+            const IOReturn rc=self->submitReport(buf);
+            static uint32_t sR4Logs=0;
+            if(sR4Logs<4){++sR4Logs;sm8845_usbcon_printf("[hid-sns] r4 rc=0x%x g=(%d,%d,%d) orient=%d\r\n",(unsigned)rc,s->gx,s->gy,s->gz,s->orient);}
             buf->release();
         }
         // Report 5: Tilt orientation (0.01 deg) when debounced 4-way orientation changes
@@ -415,7 +423,10 @@ class NativeHidInput : public IOHIDDevice {
                 static_cast<unsigned char>(tz & 0xff), static_cast<unsigned char>((tz >> 8) & 0xff),
             };
             if(IOBufferMemoryDescriptor *tbuf=IOBufferMemoryDescriptor::withBytes(tiltRep,sizeof(tiltRep),kIODirectionNone)) {
-                if(self->submitReport(tbuf)==kIOReturnSuccess) {
+                const IOReturn trc=self->submitReport(tbuf);
+                static uint32_t sR5Logs=0;
+                if(sR5Logs<4){++sR5Logs;sm8845_usbcon_printf("[hid-sns] r5 rc=0x%x orient=%d tilt=(%d,%d,%d)\r\n",(unsigned)trc,s->orient,tx,ty,tz);}
+                if(trc==kIOReturnSuccess) {
                     self->lastOrient=s->orient;
                 }
                 tbuf->release();
@@ -449,6 +460,7 @@ class NativeHidInput : public IOHIDDevice {
     static void tick(OSObject *owner,IOTimerEventSource *source) {
         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return;
         native_hid_live_checkpoint(self);
+        if(self->sensorOnly){source->setTimeoutMS(5000);return;}
         if(self->touchOnly){
             source->setTimeoutMS(1000);
             if(self->retryCount)self->touchSend();
@@ -473,20 +485,21 @@ class NativeHidInput : public IOHIDDevice {
     }
 public:
     void setTouchOnly() {touchOnly=true;}
+    void setSensorOnly() {sensorOnly=true;}
     IOWorkLoop *getWorkLoop() const override {return inputLoop;}
-    OSString *newTransportString() const override {return OSString::withCString(touchOnly?"SPI":"Virtual");}
-    OSString *newProductString() const override {return OSString::withCString(touchOnly?"Offline touch digitizer":"Offline HID input probe");}
+    OSString *newTransportString() const override {return OSString::withCString(sensorOnly?"SPU":touchOnly?"SPI":"Virtual");}
+    OSString *newProductString() const override {return OSString::withCString(sensorOnly?"Offline HID motion sensors":touchOnly?"Offline touch digitizer":"Offline HID input probe");}
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
         if(!out)return kIOReturnBadArgument;
         unsigned char combined[sizeof(descriptor)+sizeof(touchDescriptor)+sizeof(sensorDescriptor)];
         size_t size;
-        if(touchOnly){size=sizeof(touchDescriptor);memcpy(combined,touchDescriptor,size);}
+        if(sensorOnly){size=sizeof(sensorDescriptor);memcpy(combined,sensorDescriptor,size);}
+        else if(touchOnly){size=sizeof(touchDescriptor);memcpy(combined,touchDescriptor,size);}
         else{
             size=sizeof(descriptor);memcpy(combined,descriptor,size);
-            // Default: one device, keyboard collection first, digitizer second (the arrangement whose event driver
-            // and user client attach on hardware); the separate digitizer device is the opt-in touch-split.
+            // Default: one device, keyboard collection first, digitizer second (matching liuqin-ipados27 byte-for-byte).
+            // Motion sensors live in their own sensorOnly IOHIDDevice so PrimaryUsagePage 0x20/0x73 is never overwritten.
             if(touchEnabled){memcpy(combined+size,touchDescriptor,sizeof(touchDescriptor));size+=sizeof(touchDescriptor);}
-            memcpy(combined+size,sensorDescriptor,sizeof(sensorDescriptor));size+=sizeof(sensorDescriptor);
         }
         *out=IOBufferMemoryDescriptor::withBytes(combined,size,kIODirectionNone);
         return *out?kIOReturnSuccess:kIOReturnNoMemory;
@@ -526,7 +539,13 @@ public:
         // keyboard. This is a matching property, not a client entitlement.
         if(!setProperty("HIDDefaultBehavior",true))return false;
         unsigned touch=0;
-        touchEnabled=PE_parse_boot_argn("touch-hid",&touch,sizeof(touch)) && touch==1;
+        touchEnabled=!sensorOnly && PE_parse_boot_argn("touch-hid",&touch,sizeof(touch)) && touch==1;
+        if(sensorOnly) {
+            setProperty("Built-In",true);
+            setProperty("PrimaryUsagePage",(unsigned long long)0x20,32);
+            setProperty("PrimaryUsage",(unsigned long long)0x73,32);
+            setProperty("ReportInterval",(unsigned long long)16667,32);
+        }
         // DigitizerCollectionDispatch: IOHIDEventDriver (setDigitizerProperties) reads it up the service plane and then sends each
         // report's fingers as one digitizer collection with a child per finger. Without it a touch screen gets one event per finger,
         // and backboardd takes each as the whole touch set, so no two fingers are ever down together for UIKit (no pinch, no
@@ -545,16 +564,16 @@ public:
         if(touchOnly||touchEnabled) {
             if(&native_touch_set_sink)native_touch_set_sink(&NativeHidInput::touchNotify,this);
         }
-        if(!touchOnly && &native_buttons_set_sink)native_buttons_set_sink(&NativeHidInput::buttonsNotify,this);
-        if(!touchOnly && &native_accel_set_sink)native_accel_set_sink(&NativeHidInput::sensorNotify,this);
+        if(!touchOnly && !sensorOnly && &native_buttons_set_sink)native_buttons_set_sink(&NativeHidInput::buttonsNotify,this);
+        if(sensorOnly && &native_accel_set_sink)native_accel_set_sink(&NativeHidInput::sensorNotify,this);
         setProperty("OfflineInputProbe",true);
-        native_hid_input_observed(2,0);
-        timer->setTimeoutMS(1000);return true;
+        if(!sensorOnly)native_hid_input_observed(2,0);
+        timer->setTimeoutMS(sensorOnly?5000:1000);return true;
     }
     void stop(IOService *provider) override {
         if((touchOnly||touchEnabled) && &native_touch_set_sink)native_touch_set_sink(nullptr,nullptr);
-        if(!touchOnly && &native_buttons_set_sink)native_buttons_set_sink(nullptr,nullptr);
-        if(!touchOnly && &native_accel_set_sink)native_accel_set_sink(nullptr,nullptr);
+        if(!touchOnly && !sensorOnly && &native_buttons_set_sink)native_buttons_set_sink(nullptr,nullptr);
+        if(sensorOnly && &native_accel_set_sink)native_accel_set_sink(nullptr,nullptr);
         if(timer){timer->cancelTimeout();inputLoop->removeEventSource(timer);OSSafeReleaseNULL(timer);}
         IOHIDDevice::stop(provider);
     }
@@ -563,3 +582,4 @@ public:
 OSDefineMetaClassAndStructors(NativeHidInput,IOHIDDevice)
 extern "C" IOService *native_hid_input_allocate(void) {return new NativeHidInput;}
 extern "C" IOService *native_hid_touch_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setTouchOnly();return device;}
+extern "C" IOService *native_hid_sensor_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setSensorOnly();return device;}

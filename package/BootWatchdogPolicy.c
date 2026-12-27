@@ -89,8 +89,8 @@ char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchd
 #else
     " backlight=1 buttons=1 offline-key-events=1 aks=1 aks-sls=3"
     " offline-hid-input=1 offline-hid-home=1 touchprobe=2 touchspi=20 touch-hid=1 opd-dynvol=1"
-    " dpu-hw-vblank=1 opd-dispidle=1 opd-quiet=1 opd-gpu-restart=1 platform-sleep=1"
-    " awdl=1 bluetooth=1 audio=5 vt-paravirt=1 opd-stage7=2 opd-fastchg=61"
+    " dpu-hw-vblank=1 opd-dispidle=1 opd-quiet=1 opd-gpu-restart=1"
+    " bluetooth=1 audio=5 vt-paravirt=1 opd-stage7=2 opd-fastchg=61"
     " ios-auth-compat=1 ios-store-compat=1 music-bridge=1"
     " vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd"
 #endif
@@ -223,6 +223,49 @@ static int opd2515_init_zh_hans_locale(proc_t p, uint64_t scratch) {
  return err;
 }
 
+// One-shot icon cache invalidation so iconservicesagent regenerates sidebar icons with CPU rendering.
+static int opd2515_reset_icon_cache_once(proc_t p, uint64_t scratch) {
+ const char *marker = "/private/var/ngpu/icon-cache-reset-2";
+ int32_t result = 0;
+ int err = copyout(marker, scratch, strlen(marker) + 1);
+ if (err) return err;
+ struct open_args ck = {.path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0};
+ if (open(p, &ck, &result) == 0) {
+  struct close_args cl = {.fd = result};
+  (void)sys_close(p, &cl, &result);
+  return 0;
+ }
+ static const char *const targets[] = {
+  "/private/var/db/unixnu/icon-cache-build",
+  "/private/var/mobile/Library/Caches/com.apple.iconservices.store",
+  "/Library/Caches/com.apple.iconservices.store",
+ };
+ for (unsigned i = 0; i < sizeof(targets) / sizeof(targets[0]); ++i) {
+  if (copyout(targets[i], scratch, strlen(targets[i]) + 1) == 0) {
+   struct unlink_args rm = {.path = scratch};
+   (void)unlink(p, &rm, &result);
+  }
+ }
+ if (copyout("/private/var/ngpu", scratch, strlen("/private/var/ngpu") + 1) == 0) {
+  struct mkdir_args md = {.path = scratch, .mode = 0755};
+  int merr = mkdir(p, &md, &result);
+  if (merr && merr != EEXIST) return merr;
+ }
+ err = copyout(marker, scratch, strlen(marker) + 1);
+ if (!err) {
+  struct open_args mk = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, .mode = 0644};
+  err = open(p, &mk, &result);
+  if (!err) {
+   struct close_args cl = {.fd = result};
+   err = sys_close(p, &cl, &result);
+  } else if (err == EEXIST) {
+   err = 0;
+  }
+ }
+ printf("opd2515 icon cache reset: %d\n", err);
+ return err;
+}
+
 int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  proc_t p=process;
  int enabled=0,error=0,fd=-1;int32_t result=0;
@@ -244,6 +287,7 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  }
  if(setup==1)printf("sheng setup flags reset: Hello page on this boot\n");
  (void)opd2515_init_zh_hans_locale(p, scratch);
+ (void)opd2515_reset_icon_cache_once(p, scratch);
  if(!enabled && !jobs[0] && !enable_jobs[0] && !lite)return 0;
  policy[0]=0;strlcat(policy,policy_head,sizeof(policy));
  if(enabled)strlcat(policy,policy_watchdogd,sizeof(policy));

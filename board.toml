@@ -170,8 +170,8 @@ kernel_args = [
   "dpu-scanout=2", "dpu-hw-vblank=1", "opd-dispidle=1", "vsync=120", "vsync-fixed=1", "ca-triple-buffer=1",
   "fb-gpu=1", "fb-bgra=1", "tu-cb=0", "gpu-addon=1", "gpuprobe=199", "backlight=1",
   "offline-key-events=1", "aks=1", "aks-sls=3",
-  "usbcon=1", "opd-stage7=2", "opd-fastchg=61", "platform-sleep=1",
-  "rproc=3", "awdl=1", "bt=1", "vt-paravirt=1",
+  "usbcon=1", "opd-stage7=2", "opd-fastchg=61",
+  "rproc=3", "bt=1", "vt-paravirt=1",
   "ios-auth-compat=1", "ios-store-compat=1", "music-bridge=1",
   "offline-hid-input=1", "offline-hid-home=1",
   "touchprobe=2", "touchspi=20", "touch-hid=1", "buttons=1", "opd-dynvol=1",
@@ -192,7 +192,7 @@ bluetooth_tool = "scripts/build-bluetooth-userspace.py"
 bluetooth_target = "ios27"
 
 [payload.runtime.launchd_job_environment."com.apple.iconservices.iconservicesagent"]
-FORCE_SOFTWARE_RENDERER = "0"
+FORCE_SOFTWARE_RENDERER = "1"
 CI_ENABLE_METAL_GPU = "0"
 
 [payload.adt]
