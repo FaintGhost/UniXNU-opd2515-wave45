@@ -939,6 +939,28 @@ int authFwHeader(FwImg &img, uint32_t pasId, uint64_t base) {
     return 0;
 }
 
+// Device mappings reject DC ZVA and unaligned stores. A null source clears the BSS tail.
+static void storeFwBytes(volatile uint8_t *dst, const uint8_t *src, size_t len) {
+    while (len && (reinterpret_cast<uintptr_t>(dst) & 7u)) {
+        *dst++ = src ? *src++ : 0;
+        --len;
+    }
+    while (len >= sizeof(uint64_t)) {
+        uint64_t word = 0;
+        if (src) {
+            __builtin_memcpy(&word, src, sizeof(word));
+            src += sizeof(word);
+        }
+        *reinterpret_cast<volatile uint64_t *>(dst) = word;
+        dst += sizeof(word);
+        len -= sizeof(word);
+    }
+    while (len) {
+        *dst++ = src ? *src++ : 0;
+        --len;
+    }
+}
+
 int loadFwSegments(FwImg &img, uint64_t base, uint64_t size) {
     Window region;
     if (!region.open(base, size, kIOMapWriteCombineCache)) return -12;
@@ -950,17 +972,17 @@ int loadFwSegments(FwImg &img, uint64_t base, uint64_t size) {
         uint64_t at = 0;
         if (!s.load) continue;
         if (qcom_mdt_place(&img.mdt, i, base, size, &at)) { rc = -7; break; }
-        uint8_t *to = const_cast<uint8_t *>(region.va) + at;
+        volatile uint8_t *to = region.va + at;
         for (uint64_t done = 0; !rc && done < s.file_size;) {
             const size_t n = (s.file_size - done < kChunk) ? static_cast<size_t>(s.file_size - done) : kChunk;
             if (opd2515_fw_read(img.file, s.file_offset + done, bounce, n)) { rc = -5; break; }
-            memcpy(to + done, bounce, n);
+            storeFwBytes(to + done, bounce, n);
             done += n;
             // Keep ADSP audio + sensors GLINK serviced while loading multi-MiB WPSS firmware!
             serviceBackgroundPeers();
         }
         if (!rc && s.memory_size > s.file_size) {
-            bzero(to + s.file_size, static_cast<size_t>(s.memory_size - s.file_size));
+            storeFwBytes(to + s.file_size, nullptr, static_cast<size_t>(s.memory_size - s.file_size));
         }
     }
     __asm__ volatile("dsb sy" : : : "memory");
