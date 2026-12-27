@@ -1019,7 +1019,9 @@ late_map = {}
 for obj_name, src_name in LATE_STRIP_TARGETS.items():
     late_map[obj_name] = strip_late_ctor(llvm, OUT / obj_name, src_name)
 
-board_objects = [*qcom_objs, *smmu4k_objs, *iris_objs]
+gpu_fw = OUT / 'Opd2515GpuFw.o'
+run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', KITS / 'Opd2515GpuFw.S', '-o', gpu_fw])
+board_objects = [*qcom_objs, *smmu4k_objs, *iris_objs, gpu_fw]
 for _, _, dst, _, _ in board_specs:
     board_objects.append(late_map.get(dst.name, dst))
 

@@ -79,6 +79,9 @@ void     opd2515_agx_set_rt_nc(uint32_t on);
 uint32_t opd2515_agx_get_rt_nc(void);
 int      gpuAgxMapAttr(uint32_t id, uint64_t va, const uint64_t *pa, uint32_t pages, bool read_only, uint64_t pteAttr);
 
+extern uint8_t opd2515_gmu_fw_image[111686];
+extern uint8_t opd2515_sqe_fw_image[122452];
+extern uint8_t opd2515_zap_fw_image[12088];
 int native_ufs_part_find(const char *, uint32_t *, uint64_t *, uint64_t *);
 int opd2515_fw_read_part_file(const char *, const char *, uint8_t **, uint32_t *);
 void opd2515_fw_free_buf(uint8_t *, uint32_t);
@@ -868,7 +871,7 @@ bool parseZap(const FirmwareBlob &zap, ZapLayout &layout);
 Firmware gFirmware = {};
 
 bool fwCheck(const Firmware &fw) {
-    IOLog("OPD2515-GPU: ESP FW sizes: gmu=%llu sqe=%llu zap=%llu\n",
+    IOLog("OPD2515-GPU: FW sizes: gmu=%llu sqe=%llu zap=%llu\n",
           (unsigned long long)fw.gmu.size,
           (unsigned long long)fw.sqe.size,
           (unsigned long long)fw.zap.size);
@@ -919,6 +922,21 @@ bool loadFirmware() {
     unsigned expected = Empty;
     if (!__atomic_compare_exchange_n(&state, &expected, Loading, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return expected == Ready;
+    // Embedded buffers stay in __DATA_CONST for the entire boot. Never free them as ESP allocations.
+    uint32_t ramFw = 0;
+    if (PE_parse_boot_argn("opd-ram-fw", &ramFw, sizeof(ramFw)) && ramFw == 1) {
+        static Firmware local;
+        local.gmu = {opd2515_gmu_fw_image, sizeof(opd2515_gmu_fw_image)};
+        local.sqe = {opd2515_sqe_fw_image, sizeof(opd2515_sqe_fw_image)};
+        local.zap = {opd2515_zap_fw_image, sizeof(opd2515_zap_fw_image)};
+        uint32_t version;
+        memcpy(&version, local.sqe.bytes + 4, sizeof(version));
+        const bool ok = version == 0x01310095u && parseZap(local.zap, local.layout) && fwCheck(local);
+        if (ok) gFirmware = local;
+        sm8845_usbcon_printf("\r\n[gpu] gen80900 RAM firmware ok=%u sqe=0x%x\r\n", ok ? 1u : 0u, version);
+        __atomic_store_n(&state, ok ? Ready : Failed, __ATOMIC_RELEASE);
+        return ok;
+    }
     // Wait for NativeUfs::startRoot() to finish bringing up LUN0 so we never
     // permanently latch Failed if gpuProbeThread races ahead of UFS init.
     uint32_t espLun = 0;
