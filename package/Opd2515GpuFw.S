@@ -18,7 +18,8 @@ _opd2515_zap_fw_image:
 .byte 0x5a
 .space 12087, 0
 
-// WCN7750 board data and regulatory database, filled only in the local image.
+// The stock __DATA_CONST slot ends just after the GPU blobs. Keep WCN7750 in read-only __TEXT.
+.section __TEXT,__opd_wifi
 .globl _opd2515_wifi_bdwlan_image
 .p2align 3
 _opd2515_wifi_bdwlan_image:
