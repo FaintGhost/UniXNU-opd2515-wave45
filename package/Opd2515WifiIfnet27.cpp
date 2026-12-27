@@ -57,7 +57,7 @@ extern "C" {
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 void opd2515_wifi_get_mac(uint8_t out[6]);
 int  opd2515_wifi_kev_post(struct kev_msg *msg) __asm__("_kev_post_msg");
-void proc_selfname(void *buf, int size);
+void proc_selfname(char *buf, int size);
 void opd2515_wifi_ifnet27_ctors(void) __asm__("__GLOBAL__sub_I_Opd2515WifiIfnet27.cpp");
 void opd2515_wifi_ifnet27_static_init(void);
 }

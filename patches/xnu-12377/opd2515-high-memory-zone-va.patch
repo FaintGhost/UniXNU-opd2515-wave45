@@ -1,6 +1,6 @@
 --- a/osfmk/kern/zalloc.c
 +++ b/osfmk/kern/zalloc.c
-@@ -174,3 +174,7 @@
+@@ -174,3 +174,8 @@
  #define ZONE_MAP_MAX            (8ULL << 30)
 -#define ZONE_MAP_VA_SIZE        (24ULL << 30)
 +/* OPD2515: preserve the stock layout on the 6 GiB fallback. For the
@@ -10,7 +10,7 @@
 +static SECURITY_READ_ONLY_LATE(vm_size_t) opd_zone_va_bytes = (24ULL << 30);
 +#define ZONE_MAP_VA_SIZE        opd_zone_va_bytes
  #endif
-@@ -10055,4 +10059,9 @@
+@@ -10055,4 +10060,9 @@
  static void
  zone_set_map_sizes(void)
  {
@@ -20,7 +20,7 @@
 +	}
 +#endif
  	vm_size_t zsize;
-@@ -10138,3 +10147,10 @@
+@@ -10138,3 +10148,10 @@
   */
 -KMEM_RANGE_REGISTER_STATIC(zones, &zone_map_range, ZONE_MAP_VA_SIZE);
 +KMEM_RANGE_REGISTER_DYNAMIC(zones, &zone_map_range, ^{
