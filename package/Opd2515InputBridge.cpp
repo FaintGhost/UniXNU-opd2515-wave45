@@ -329,6 +329,7 @@ void spmiButtonPollThread(void *, wait_result_t) {
     mapMap->release();
     IOLog("OPD2515-BTN: SPMI ver=0x%08x v8=%u maxApids=%u ponApid=%d volDnApid=%d\n",
           ver, v8 ? 1u : 0u, maxApids, ponApid, volDnApid);
+    sm8845_usbcon_printf("[btn] poll pon=%d volDn=%d\r\n", ponApid, volDnApid);
     if (ponApid < 0 && volDnApid < 0) {
         obsMap->release();
         return;
@@ -398,6 +399,11 @@ void spmiButtonPollThread(void *, wait_result_t) {
         // Forward both edges unchanged, including a shutdown hold and volume chords.
         if (mask != prevMask) {
             __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
+            if ((prevMask ^ mask) & 2u) {
+                sm8845_usbcon_printf("[btn] power=%u sink=%u off=%d bl=%u\r\n", (mask >> 1) & 1u,
+                    __atomic_load_n(&gNativeButtonsSink, __ATOMIC_ACQUIRE) ? 1u : 0u,
+                    opd2515_buttons_is_screen_off(), opd2515_backlight27_is_active() ? 1u : 0u);
+            }
             prevMask = mask;
             if (void (*sink)(void *, uint32_t) = __atomic_load_n(&gNativeButtonsSink, __ATOMIC_ACQUIRE)) {
                 sink(gNativeButtonsCtx, mask);

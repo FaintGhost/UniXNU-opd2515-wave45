@@ -42,12 +42,9 @@ void opd2515_fw_free_buf(uint8_t *buf, uint32_t size);
 void opd2515_audio_push_mic(const int16_t *samples, uint32_t count);
 uint64_t kvtophys(vm_offset_t addr);
 
-// Weak hidden empty defaults overridden by SHA-pinned Opd2515WifiBdf.o when inputs/wifi-bdf/ is present.
-// visibility("hidden") ensures zero chained-fixup imports in arm64e.kernel prelink.
-__attribute__((weak, visibility("hidden"))) extern const uint8_t opd2515_wifi_bdwlan_image[1] = {0};
-__attribute__((weak, visibility("hidden"))) extern const uint64_t opd2515_wifi_bdwlan_size = 0;
-__attribute__((weak, visibility("hidden"))) extern const uint8_t opd2515_wifi_regdb_image[1] = {0};
-__attribute__((weak, visibility("hidden"))) extern const uint64_t opd2515_wifi_regdb_size = 0;
+// Host packaging verifies the two WCN7750 files before filling the RAM image.
+extern const uint8_t opd2515_wifi_bdwlan_image[125396];
+extern const uint8_t opd2515_wifi_regdb_image[24278];
 }
 
 namespace {
@@ -1248,6 +1245,12 @@ void wifiStepBarReadOnly(const char *tag = "mission", uint32_t customOff = 0xfff
     }
 }
 
+// Require a complete pair. Unfilled RAM slots retain the stock modem-file fallback.
+bool wifiHasBoardData() {
+    return memcmp(opd2515_wifi_bdwlan_image, "\x7f" "ELF", 4) == 0 &&
+           opd2515_wifi_regdb_image[0] == 0x14 && opd2515_wifi_regdb_image[1] == 0xba;
+}
+
 void runWifiMissionProbe() {
     uint32_t mode = __atomic_load_n(&gWifiMissionMode, __ATOMIC_ACQUIRE);
     sm8845_usbcon_printf("\r\n[s6] === Stage-6b WCN7750 Wi-Fi Stock-Truth Sequence (%s) ===\r\n",
@@ -1282,18 +1285,18 @@ void runWifiMissionProbe() {
     //   -> M3(phy_ucode) -> AUX(aux_ucode) -> QDSS(0x44).
     // Prefer SHA-pinned ODM blobs (OPD2515 PCB FEM/LNA/antenna switch); fall back to active modem_<slot> if absent.
     bool regdbOk = false;
-    if (mode != 1u && opd2515_wifi_regdb_size > 0u) {
+    if (mode != 1u && wifiHasBoardData()) {
         regdbOk = wifiDownloadBdfBuf(node, port, txn, "odm:wcn7750/regdb.bin",
-                                     opd2515_wifi_regdb_image, static_cast<uint32_t>(opd2515_wifi_regdb_size),
+                                     opd2515_wifi_regdb_image, sizeof(opd2515_wifi_regdb_image),
                                      gWifiBoardId, 4u);
     } else {
         regdbOk = wifiDownloadBdfFile(node, port, txn, "image/wcn7750/regdb.bin", gWifiBoardId, 4u);
     }
     if (regdbOk) gWifiS6Diag.healthBits |= OPD_WHEALTH_REGDB_OK;
     else         sm8845_usbcon_printf("[s6] WARNING: Wi-Fi regdb.bin download failed\r\n");
-    if (mode != 1u && opd2515_wifi_bdwlan_size > 0u) {
+    if (mode != 1u && wifiHasBoardData()) {
         if (!wifiDownloadBdfBuf(node, port, txn, "odm:wcn7750/bdwlan.elf",
-                                opd2515_wifi_bdwlan_image, static_cast<uint32_t>(opd2515_wifi_bdwlan_size),
+                                opd2515_wifi_bdwlan_image, sizeof(opd2515_wifi_bdwlan_image),
                                 gWifiBoardId, 1u)) return;
     } else {
         const char *bdfPath = (mode == 1u) ? "image/wcn7750/bdwlan.bin" : "image/wcn7750/bdwlan.e01";
@@ -1440,13 +1443,13 @@ void runWifiStepCmd() {
     else if (strncmp(s, "bdf", 3) == 0) {
         const char *p = s + 3; while (*p == ' ') p++;
         if (strcmp(p, "odm") == 0) {
-            if (opd2515_wifi_regdb_size > 0u)
+            if (wifiHasBoardData())
                 (void)wifiDownloadBdfBuf(node, port, txn, "odm:wcn7750/regdb.bin",
-                                         opd2515_wifi_regdb_image, static_cast<uint32_t>(opd2515_wifi_regdb_size),
+                                         opd2515_wifi_regdb_image, sizeof(opd2515_wifi_regdb_image),
                                          gWifiBoardId, 4u);
-            if (opd2515_wifi_bdwlan_size > 0u)
+            if (wifiHasBoardData())
                 (void)wifiDownloadBdfBuf(node, port, txn, "odm:wcn7750/bdwlan.elf",
-                                         opd2515_wifi_bdwlan_image, static_cast<uint32_t>(opd2515_wifi_bdwlan_size),
+                                         opd2515_wifi_bdwlan_image, sizeof(opd2515_wifi_bdwlan_image),
                                          gWifiBoardId, 1u);
             else
                 sm8845_usbcon_printf("[s6] wifi step bdf odm: pinned ODM BDF not linked\r\n");

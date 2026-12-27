@@ -17,3 +17,15 @@ _opd2515_sqe_fw_image:
 _opd2515_zap_fw_image:
 .byte 0x5a
 .space 12087, 0
+
+// WCN7750 board data and regulatory database, filled only in the local image.
+.globl _opd2515_wifi_bdwlan_image
+.p2align 3
+_opd2515_wifi_bdwlan_image:
+.byte 0x42
+.space 125395, 0
+.globl _opd2515_wifi_regdb_image
+.p2align 3
+_opd2515_wifi_regdb_image:
+.byte 0x52
+.space 24277, 0
