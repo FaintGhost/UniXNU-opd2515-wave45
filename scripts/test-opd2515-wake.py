@@ -58,7 +58,7 @@ auto gNativeButtonsSink=&report;
 #define publish(...) ((void)0)
 #define gService true
 #define kIOReturnSuccess 0
-''' + section(bl, 'int gSteadyPct =', 'constexpr uint32_t kCurve') + r'''
+''' + section(bridge, 'struct VolumeKey {', 'void spmiButtonPollThread(') + section(bl, 'int gSteadyPct =', 'constexpr uint32_t kCurve') + r'''
 int brightness(int pct) {
     const uint64_t now=nowMs;
     IOLockLock(gLock);
@@ -92,6 +92,15 @@ void opd2515_buttons_set_screen_off(int off,const char *) {
 }
 void drain() { while(queued) {queued=false; screenTransitionWork(nullptr,nullptr);} }
 int main() {
+    VolumeKey volume;
+    for (int ms=0;ms<32;ms+=8) assert(!volume.sample(true,true,ms,32));
+    assert(!volume.sample(true,false,32,32));
+    assert(!volume.sample(true,true,48,32));
+    assert(!volume.sample(false,true,80,32));
+    assert(!volume.sample(true,true,88,32));
+    assert(volume.sample(true,true,120,32));
+    assert(volume.sample(false,false,128,32));
+    assert(!volume.sample(true,false,136,32));
     gSteadyPct=39;
     brightness(0); drain();
     assert(slept==1 && level==0);
@@ -139,7 +148,7 @@ int main() {
     key(0); assert(attempts==5 && edges==1);
     nowMs+=250; key(0); key(0);
     assert(attempts==6 && edges==2 && reports[1]==0);
-    puts("PASS asynchronous wake, 40 fade interruptions, 45ms hold, double tap, chord, long press, release retry and blank-only fallback");
+    puts("PASS volume confirmation and failed reads, asynchronous wake, 40 fade interruptions, 45ms hold, double tap, chord, long press, release retry and blank-only fallback");
 }
 '''
 with tempfile.TemporaryDirectory() as tmp:

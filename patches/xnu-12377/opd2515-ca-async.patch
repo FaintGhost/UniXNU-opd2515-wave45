@@ -9,15 +9,11 @@
  	imgp->ip_endargv = imgp->ip_strendp;
  	imgp->ip_envc = 0;
  
-+	/*
-+	 * CPU framebuffer rendering can hit a timing-sensitive Core Animation
-+	 * asynchronous-node assertion while backboardd changes scenes. The
-+	 * workaround is opt-in and scoped to that daemon so ordinary execs keep
-+	 * their caller-supplied environment.
-+	 */
-+	unsigned opd_disable_ca_async = 0;
-+	if (PE_parse_boot_argn("opd-disable-ca-async", &opd_disable_ca_async,
-+	    sizeof(opd_disable_ca_async)) && opd_disable_ca_async != 0) {
++	/* Keep the backboardd workaround independent of the Settings icon experiment. */
++	unsigned opd_disable_ca_async = 0, opd_prefs_ci = 0;
++	PE_parse_boot_argn("opd-disable-ca-async", &opd_disable_ca_async, sizeof(opd_disable_ca_async));
++	PE_parse_boot_argn("prefs-ci", &opd_prefs_ci, sizeof(opd_prefs_ci));
++	if (opd_disable_ca_async || opd_prefs_ci == 1) {
 +		const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
 +		const char *base = path;
 +		for (const char *at = path; *at != '\0'; ++at) {
@@ -25,10 +21,14 @@
 +				base = at + 1;
 +			}
 +		}
-+		if (!strcmp(base, "backboardd")) {
-+			static const char ca_disable_async[] = "CA_DISABLE_ASYNCHRONOUS=1";
-+			error = exec_add_user_string(imgp, CAST_USER_ADDR_T(ca_disable_async),
-+			    UIO_SYSSPACE, TRUE);
++		const char *setting = NULL;
++		if (opd_disable_ca_async && !strcmp(base, "backboardd")) {
++			setting = "CA_DISABLE_ASYNCHRONOUS=1";
++		} else if (opd_prefs_ci == 1 && !strcmp(base, "Preferences")) {
++			setting = "CI_ENABLE_METAL_GPU=0";
++		}
++		if (setting) {
++			error = exec_add_user_string(imgp, CAST_USER_ADDR_T(setting), UIO_SYSSPACE, TRUE);
 +			if (error) {
 +				goto bad;
 +			}

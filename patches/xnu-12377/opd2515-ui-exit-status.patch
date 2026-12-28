@@ -1,6 +1,6 @@
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -2353,2 +2353,25 @@
+@@ -2353,2 +2353,26 @@
  	exitval = p->p_xstat;
 +	/* Fixed service labels and numeric exit metadata only. */
 +	{
@@ -9,6 +9,7 @@
 +			"Preferences", "Settings", "SpringBoard", "backboardd", "runningboardd",
 +			"WindowServer", "frontboardd", "configd", "cfprefsd", "ReportCrash",
 +			"DocumentsApp", "Files", "fileproviderd", "iconservicesagen", "iconservicesd", "wifid",
++			"kbd", "TextInputUIServi", "WiFiPicker", "WiFiSettings",
 +			"akd", "appleaccountd", "accountsd", "cdpd", "apsd", "unixnu-anisetted",
 +			"unixnu-corefp-he", "unixnu-corefp-helper"
 +		};
@@ -50,7 +51,7 @@
  
  bool panic_on_exception_triage = false;
  
-@@ -957,5 +965,43 @@
+@@ -957,5 +965,47 @@
  		/* Note this may consume control flow if it decides the exception is unrecoverable. */
  		maybe_unrecoverable_exception_triage(exception, code);
  	}
@@ -67,6 +68,10 @@
 +			     strcmp(ui_name, "fileproviderd") == 0 ||
 +			     strcmp(ui_name, "iconservicesagen") == 0 ||
 +			     strcmp(ui_name, "iconservicesagent") == 0 ||
++			     strcmp(ui_name, "kbd") == 0 ||
++			     strcmp(ui_name, "TextInputUIService") == 0 ||
++			     strcmp(ui_name, "WiFiPicker") == 0 ||
++			     strcmp(ui_name, "WiFiSettings") == 0 ||
 +			     strcmp(ui_name, "wifid") == 0 ||
 +			     strcmp(ui_name, "akd") == 0 ||
 +			     strcmp(ui_name, "appleaccountd") == 0 ||

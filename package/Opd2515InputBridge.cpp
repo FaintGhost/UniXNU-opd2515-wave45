@@ -333,6 +333,30 @@ bool spmiObsRead8(volatile uint8_t *obs, uint32_t apid, uint8_t reg, uint8_t &ou
     return false;
 }
 
+// Confirm only new volume presses. Never delay a release or manufacture a press from a failed read.
+struct VolumeKey {
+    uint64_t since = 0;
+    bool pending = false;
+    bool held = false;
+
+    bool sample(bool valid, bool down, uint64_t now, uint64_t confirmTicks) {
+        if (!valid) {
+            pending = false;
+        } else if (!down) {
+            pending = held = false;
+        } else if (!held) {
+            if (!pending) {
+                pending = true;
+                since = now;
+            } else if (now - since >= confirmTicks) {
+                held = true;
+                pending = false;
+            }
+        }
+        return held;
+    }
+};
+
 void spmiButtonPollThread(void *, wait_result_t) {
     IODeviceMemory *mCore = IODeviceMemory::withRange(kSpmiCorePhys, 0x3000ULL);
     IODeviceMemory *mMap  = IODeviceMemory::withRange(kSpmiMapPhys,  0x8000ULL);
@@ -395,6 +419,9 @@ void spmiButtonPollThread(void *, wait_result_t) {
         opd2515_pmic_irq_init(volDnApid >= 0 ? volDnMap : 0u, keyIrqWakeCb);
     }
 
+    VolumeKey volUp, volDown;
+    uint64_t volConfirmTicks = 0;
+    nanoseconds_to_absolutetime(32000000ULL, &volConfirmTicks);
     uint32_t prevRawMask = 0;
     uint32_t prevMask = 0;
     uint32_t prevSentMask = 0;
@@ -417,18 +444,29 @@ void spmiButtonPollThread(void *, wait_result_t) {
         // Failed observer reads are not button releases; track physical mask separately from swapped mask.
         uint32_t rawMask = prevRawMask;
         uint8_t sts = 0;
-        if (ponApid >= 0 && spmiObsRead8(obs, static_cast<uint32_t>(ponApid), kRegIntRtSts, sts)) {
+        const bool ponValid = ponApid >= 0 && spmiObsRead8(obs, static_cast<uint32_t>(ponApid), kRegIntRtSts, sts);
+        if (ponValid) {
             rawMask &= ~6u;
             if (sts & kBitPower) rawMask |= (1u << 1); // Consumer Power
             if (sts & kBitResin) rawMask |= (1u << 2); // Consumer Volume Increment
         }
-        if (volDnApid >= 0 && spmiObsRead8(obs, static_cast<uint32_t>(volDnApid), kRegIntRtSts, sts)) {
+        const bool gpioValid = volDnApid >= 0 && spmiObsRead8(obs, static_cast<uint32_t>(volDnApid), kRegIntRtSts, sts);
+        if (gpioValid) {
             rawMask &= ~8u;
             if ((sts & kBitGpio) == 0u) rawMask |= (1u << 3); // Active LOW -> Consumer Volume Decrement
         }
+        const uint64_t sampleTime = mach_absolute_time();
+        const uint32_t prevVolume = (volUp.held ? 4u : 0u) | (volDown.held ? 8u : 0u);
+        uint32_t mask = rawMask & 2u;
+        if (volUp.sample(ponValid, rawMask & 4u, sampleTime, volConfirmTicks)) mask |= 4u;
+        if (volDown.sample(gpioValid, rawMask & 8u, sampleTime, volConfirmTicks)) mask |= 8u;
+        const uint32_t swap = __atomic_load_n(&gSwapVol, __ATOMIC_ACQUIRE);
+        if (((prevRawMask ^ rawMask) & 12u) || prevVolume != (mask & 12u)) {
+            sm8845_usbcon_printf("[btn] volume raw=%u stable=%u swap=%u tick=%llu\r\n",
+                                 rawMask & 12u, mask & 12u, swap, static_cast<unsigned long long>(sampleTime));
+        }
         prevRawMask = rawMask;
-        uint32_t mask = rawMask;
-        if (__atomic_load_n(&gSwapVol, __ATOMIC_ACQUIRE) != 0u) {
+        if (swap != 0u) {
             const uint32_t vu = (mask >> 2) & 1u;
             const uint32_t vd = (mask >> 3) & 1u;
             mask = (mask & ~0xcu) | (vd << 2) | (vu << 3);
@@ -544,7 +582,7 @@ void spmiButtonPollThread(void *, wait_result_t) {
                 }
             }
         }
-        const bool anyHeld = (mask != 0u) || (sentMask != 0u);
+        const bool anyHeld = rawMask != 0u || sentMask != 0u;
         if (!anyHeld) __atomic_store_n(&gKeyDone, keySeq, __ATOMIC_RELEASE);
         if (!anyHeld && opd2515_buttons_is_screen_off() != 0 && opd2515_pmic_keys_armed()) {
             uint64_t deadline = 0;

@@ -1957,8 +1957,8 @@ void parseMgmtRxEvent(const uint8_t *tlvs, uint32_t tlvLen) {
                                    gWifi.connSsid, gWifi.connSsidLen);
                 wifiQueueLinkLoss(reason);
             } else if (gWifi.staState == OPD_STA_KEYS) {
-                // Fast-fail WPA2 4-way on AP rejection (e.g. wrong passphrase / MIC failure)
-                int32_t res = (reason == 14u || reason == 15u || reason == 2u) ? OPD_WIFI_RES_BAD_KEY : OPD_WIFI_RES_FAIL;
+                // Reason 2 invalidates the prior association but does not diagnose a bad password.
+                const int32_t res = (reason == 14u || reason == 15u) ? OPD_WIFI_RES_BAD_KEY : OPD_WIFI_RES_FAIL;
                 gWifi.lastConnResult = res;
                 gWifi.staState = OPD_STA_IDLE;
                 __atomic_store_n(&gWifi.pendDisconnect, true, __ATOMIC_RELEASE);
