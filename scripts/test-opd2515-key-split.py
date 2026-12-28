@@ -15,13 +15,13 @@ code = r'''
 struct IOService {};
 static unsigned mode, registrations, detached, destroyed;
 static void *sink;
-void native_buttons_set_sink(void (*)(void *, unsigned), void *) __attribute__((weak));
+void native_buttons_set_sink(int (*)(void *, unsigned), void *) __attribute__((weak));
 static bool PE_parse_boot_argn(const char *,unsigned *v,unsigned) { *v=mode?1:0; return mode!=0; }
 #define OSSafeReleaseNULL(x) do {delete (x); (x)=nullptr;} while(0)
 #define sm8845_usbcon_printf(...) ((void)0)
 struct NativeHidInput: IOService {
     bool powerKeyOnly=false, ownsButtons=false;
-    static void buttonsNotify(void *, unsigned) {}
+    static int buttonsNotify(void *, unsigned) {return 0;}
     bool init() {return mode!=1;}
     bool attach(IOService *) {return mode!=2;}
     bool start(IOService *) {return mode!=3;}
@@ -29,7 +29,7 @@ struct NativeHidInput: IOService {
     ~NativeHidInput() {if(powerKeyOnly) ++destroyed;}
 ''' + bind + r'''
 };
-void native_buttons_set_sink(void (*)(void *, unsigned), void *target) { ++registrations; sink=target; }
+void native_buttons_set_sink(int (*)(void *, unsigned), void *target) { ++registrations; sink=target; }
 int main() {
     for(mode=0;mode<=4;++mode) {
         NativeHidInput primary;

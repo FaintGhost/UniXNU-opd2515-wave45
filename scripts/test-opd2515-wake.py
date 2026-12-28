@@ -47,7 +47,12 @@ void opd2515_buttons_set_screen_off(int,const char *);
 void applyScreenOffState(bool off,const char *reason) { opd2515_buttons_set_screen_off(off,reason); }
 void *gNativeButtonsCtx;
 uint32_t reports[16];
-void report(void *,uint32_t mask) { assert(edges<16); reports[edges++]=mask; }
+int failures, attempts;
+int report(void *,uint32_t mask) {
+    ++attempts;
+    if(failures) { --failures; return -1; }
+    assert(edges<16); reports[edges++]=mask; return 0;
+}
 auto gNativeButtonsSink=&report;
 #define sm8845_usbcon_printf(...) ((void)0)
 #define publish(...) ((void)0)
@@ -61,7 +66,9 @@ int brightness(int pct) {
 }
 ''' + section(bridge, 'bool opd2515_buttons_lock_pending(uint32_t gen) {', 'int opd2515_buttons_is_screen_off(void) {') + section(bl, 'extern "C" void opd2515_backlight_request_lock_fade(', 'extern "C" uint32_t opd2515_backlight27_requests') + section(bridge,'void lockFallbackWork(thread_call_param_t, thread_call_param_t param1) {','void audioSleepDelayWork(') + r'''
 void key(uint32_t mask) {
-    static uint32_t prevMask,prevSentMask,pwrLogCount;
+    static uint32_t prevMask,prevSentMask,pwrLogCount,sendTargetMask,sendRetryCnt,sendErrLogCnt;
+    static uint64_t sendBackoffUntil;
+    constexpr uint64_t sendBackoffTicks=250;
     static uint64_t pressedAt,minPowerHoldUntil;
     constexpr uint64_t minPowerHoldTicks=45;
     static bool longPress, suppressReleaseToggle, hadChord;
@@ -127,7 +134,12 @@ int main() {
     key(2); nowMs+=650; key(0); assert(!pendingTimer);
     edges=0; key(2); nowMs+=8; key(0); nowMs+=8; key(2); nowMs+=60; key(0);
     assert(edges==4 && reports[0]==2 && reports[1]==0 && reports[2]==2 && reports[3]==0);
-    puts("PASS asynchronous wake, 40 fade interruptions, 45ms hold, double tap, chord, long press and blank-only fallback");
+    edges=0; key(2); nowMs+=90; failures=5; attempts=0;
+    for(int i=0;i<5;i++) { key(0); nowMs+=8; }
+    key(0); assert(attempts==5 && edges==1);
+    nowMs+=250; key(0); key(0);
+    assert(attempts==6 && edges==2 && reports[1]==0);
+    puts("PASS asynchronous wake, 40 fade interruptions, 45ms hold, double tap, chord, long press, release retry and blank-only fallback");
 }
 '''
 with tempfile.TemporaryDirectory() as tmp:

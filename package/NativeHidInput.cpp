@@ -14,6 +14,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSIterator.h>
+#include <libkern/c++/OSNumber.h>
 #include <pexpert/pexpert.h>
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/IODeviceTreeSupport.h>
@@ -28,13 +29,14 @@ extern "C" void native_hid_live_checkpoint(IOService *);
 extern "C" bool native_hid_input_requested(void);
 extern "C" void native_touch_set_sink(void (*)(void *), void *) __attribute__((weak_import));
 // Optional hardware buttons fed by the board button driver: a mask of report 2 bits, sent on every change.
-extern "C" void native_buttons_set_sink(void (*)(void *, uint32_t), void *) __attribute__((weak_import));
+extern "C" void native_buttons_set_sink(int (*)(void *, uint32_t), void *) __attribute__((weak_import));
 // Optional 3-axis accelerometer + tilt orientation fed by board IMU (Opd2515Sensors via Opd2515InputBridge).
 extern "C" void native_accel_set_sink(void (*)(void *, int16_t, int16_t, int16_t, int32_t), void *) __attribute__((weak_import));
 // Optional touch digitizer fed by the board touch probe (kits/sheng/TouchProbe.cpp): finger set published with a seqlock.
 extern "C" {
 extern volatile uint32_t native_touch_seq, native_touch_count, native_touch_hid_reports;
 extern volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[12];
+volatile uint32_t native_buttons_deliveries = 0;
 }
 // Keyboard Application collection ensures the original generic keyboard
 // personality can match. Report 2 carries the Consumer buttons, bit 0 Menu (Home),
@@ -286,6 +288,8 @@ class NativeHidInput : public IOHIDDevice {
     bool sensorOnly=false;
     bool powerKeyOnly=false;
     bool ownsButtons=false;
+    bool touchRetry=false;
+    bool driverLogged=false;
     bool eventDriverFound=false;
     IOReturn submitReport(IOMemoryDescriptor *report) {
 #if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
@@ -311,21 +315,21 @@ class NativeHidInput : public IOHIDDevice {
     }
     static IOReturn touchAction(OSObject *owner,void *,void *,void *,void *) {
         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return kIOReturnSuccess;
-        self->touchSend();
+        const uint32_t delay=self->touchSend();
+        if(delay && self->timer)self->timer->setTimeoutMS(delay);
         return kIOReturnSuccess;
     }
-    void touchSend() {
+    uint32_t touchSend() {
         NativeHidInput *self=this;
-        if(!self->hasEventDriverCached())return;
+        if(!self->hasEventDriverCached())return 0u;
         uint32_t before=native_touch_seq;
-        if((before&1) || before==self->lastSeq)return;
+        if((before&1) || before==self->lastSeq)return 0u;
         __asm__ volatile("dmb ish":::"memory");
         unsigned count=native_touch_count;if(count>TOUCH_FINGERS)count=TOUCH_FINGERS;
         int ids[TOUCH_FINGERS],xs[TOUCH_FINGERS],ys[TOUCH_FINGERS];
         for(unsigned i=0;i<count;++i){ids[i]=native_touch_ids[i];xs[i]=native_touch_xs[i];ys[i]=native_touch_ys[i];}
         __asm__ volatile("dmb ish":::"memory");
-        if(native_touch_seq!=before)return;      // torn read: retry on the next tick
-        self->lastSeq=before;
+        if(native_touch_seq!=before)return 0u;      // torn read: retry on the next tick
         // Opd2515InputBridge normalizes Goodix GT9966 (1680 x 2520) into 0..32767 on both axes.
         unsigned char report[1+TOUCH_FINGERS*6+1]={3};
         unsigned slot=0;
@@ -354,52 +358,60 @@ class NativeHidInput : public IOHIDDevice {
             f[4]=(unsigned char)self->prevY[j];f[5]=(unsigned char)(self->prevY[j]>>8);
             ++slot;edge::native_touch_hid_multi[2]=edge::native_touch_hid_multi[2]+1;
         }
-        if(!slot){self->retryCount=0;return;}
+        if(!slot){self->lastSeq=before;self->touchRetry=false;self->retryCount=0;return 0u;}
         report[1+TOUCH_FINGERS*6]=(unsigned char)slot;
         IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
         IOReturn result=buffer?self->submitReport(buffer):kIOReturnNoMemory;
         OSSafeReleaseNULL(buffer);
         native_hid_input_observed(6,result);
-        // Only advance the previous-contact set on successful delivery.
+        // Only advance lastSeq and the previous-contact set on successful delivery.
         if(result!=kIOReturnSuccess){
+            self->touchRetry=true;
             if(self->retrySeq!=before){ self->retrySeq=before; self->retryCount=0; }
-            if(self->timer && self->touchOnly && self->retryCount<3){
-                ++self->retryCount;
-                self->lastSeq=before-2u;
-                self->timer->setTimeoutMS(8);
-            }else if(self->timer && self->touchOnly && slot>downCount){
-                // A lift may be the last frame even if other contacts remain stationary.
-                self->lastSeq=before-2u;
-                self->timer->setTimeoutMS(1000);
-            }else self->retryCount=0;
-            return;
+            if(self->touchOnly || self->touchEnabled){
+                if(self->retryCount<3){
+                    ++self->retryCount;
+                    return 8u;
+                }
+                if(slot>downCount){
+                    // A lift may be the last frame even if other contacts remain stationary.
+                    return 1000u;
+                }
+            }
+            self->retryCount=0;
+            return 0u;
         }
+        self->lastSeq=before;
+        self->touchRetry=false;
         self->retryCount=0;
         for(unsigned j=0;j<TOUCH_FINGERS;++j) {
             self->prevIds[j]=j<downCount?nextIds[j]:-1;
             if(j<downCount){self->prevX[j]=nextX[j];self->prevY[j]=nextY[j];}
         }
         native_touch_hid_reports=native_touch_hid_reports+1;
+        return 0u;
     }
     // The button driver's thread calls buttonsNotify on every change of the pressed set.
-    static void buttonsNotify(void *context,uint32_t mask) {
+    static int buttonsNotify(void *context,uint32_t mask) {
         NativeHidInput *self=static_cast<NativeHidInput *>(context);
-        if(self && self->inputLoop)self->inputLoop->runAction(&NativeHidInput::buttonsAction,self,reinterpret_cast<void *>(uintptr_t(mask)));
+        if(!self || !self->inputLoop)return kIOReturnNotReady;
+        return static_cast<int>(self->inputLoop->runAction(&NativeHidInput::buttonsAction,self,reinterpret_cast<void *>(uintptr_t(mask))));
     }
     static IOReturn buttonsAction(OSObject *owner,void *mask,void *,void *,void *) {
-        NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return kIOReturnSuccess;
+        NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);
+        if(!self)return kIOReturnNotReady;
         self->buttons=static_cast<uint8_t>(uintptr_t(mask)&0xe);
-        if(!self->hasEventDriverCached()) {
-            sm8845_usbcon_printf("[btn] hid split=%u mask=%u driver=0\r\n",self->powerKeyOnly?1u:0u,unsigned(self->buttons));
-            return kIOReturnSuccess;
-        }
+        if(!self->hasEventDriverCached())return kIOReturnNotReady;
         unsigned char report[]={2,static_cast<unsigned char>((self->down?1:0)|self->buttons)};
         IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
         IOReturn result=buffer?self->submitReport(buffer):kIOReturnNoMemory;
         OSSafeReleaseNULL(buffer);
+        if(result==kIOReturnSuccess){
+            __atomic_fetch_add(&native_buttons_deliveries,1u,__ATOMIC_RELAXED);
+        }
         native_hid_input_observed(4,result);
         sm8845_usbcon_printf("[btn] hid split=%u mask=%u rc=0x%x\r\n",self->powerKeyOnly?1u:0u,unsigned(self->buttons),unsigned(result));
-        return kIOReturnSuccess;
+        return result;
     }
     struct SensorSample { int16_t gx, gy, gz; int32_t orient; };
     static void sensorNotify(void *context,int16_t gx,int16_t gy,int16_t gz,int32_t orient) {
@@ -478,7 +490,24 @@ class NativeHidInput : public IOHIDDevice {
         if(!eventDriverFound) {
             IORegistryEntry *driver=eventDriver(this,4);
             eventDriverFound=driver!=nullptr;
-            if(driver && (touchEnabled || touchOnly))edge::install(driver);
+            if(driver) {
+                if(!driverLogged && (sensorOnly || powerKeyOnly)) {
+                    driverLogged=true;
+                    const OSMetaClass *meta=driver->getMetaClass();
+                    const char *cname=meta?meta->getClassName():"?";
+                    OSObject *po=driver->copyProperty("PrimaryUsagePage");
+                    OSObject *uo=driver->copyProperty("PrimaryUsage");
+                    OSNumber *pn=OSDynamicCast(OSNumber,po);
+                    OSNumber *un=OSDynamicCast(OSNumber,uo);
+                    const unsigned pv=pn?pn->unsigned32BitValue():0xffffffffu;
+                    const unsigned uv=un?un->unsigned32BitValue():0xffffffffu;
+                    OSSafeReleaseNULL(uo);
+                    OSSafeReleaseNULL(po);
+                    sm8845_usbcon_printf("[%s] driver=%s page=0x%x usage=0x%x\r\n",
+                        sensorOnly?"hid-sns":"hid-btn",cname,pv,uv);
+                }
+                if(touchEnabled || touchOnly)edge::install(driver);
+            }
         }
         return eventDriverFound;
     }
@@ -498,13 +527,34 @@ class NativeHidInput : public IOHIDDevice {
     }
     static void tick(OSObject *owner,IOTimerEventSource *source) {
         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return;
-        native_hid_live_checkpoint(self);
-        if(self->sensorOnly){source->setTimeoutMS(5000);return;}
-        if(self->touchOnly){
-            source->setTimeoutMS(1000);
-            if(self->retryCount)self->touchSend();
+        if(self->sensorOnly){
+            (void)self->hasEventDriverCached();
+            source->setTimeoutMS(5000);
             return;
         }
+        if(self->powerKeyOnly){
+            (void)self->hasEventDriverCached();
+            source->setTimeoutMS(5000);
+            return;
+        }
+        if(self->touchOnly){
+            if(self->touchRetry){
+                const uint32_t delay=self->touchSend();
+                source->setTimeoutMS(delay?delay:1000u);
+            }else{
+                native_hid_live_checkpoint(self);
+                source->setTimeoutMS(1000u);
+            }
+            return;
+        }
+        if(self->touchRetry){
+            const uint32_t delay=self->touchSend();
+            if(delay){
+                source->setTimeoutMS(delay);
+                return;
+            }
+        }
+        if(self->touchEnabled)native_hid_live_checkpoint(self);
         if(!self->down && !hasEventDriver(self,4)) {
             native_hid_input_observed(3,0);
             source->setTimeoutMS(1000);
@@ -548,10 +598,13 @@ public:
     OSString *newProductString() const override {return OSString::withCString(powerKeyOnly?"Native Consumer Power/Volume Keys":sensorOnly?"Offline HID motion sensors":touchOnly?"Offline touch digitizer":"Offline HID input probe");}
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
         if(!out)return kIOReturnBadArgument;
+        if(powerKeyOnly) {
+            *out=IOBufferMemoryDescriptor::withBytes(powerKeyDescriptor,sizeof(powerKeyDescriptor),kIODirectionNone);
+            return *out?kIOReturnSuccess:kIOReturnNoMemory;
+        }
         unsigned char combined[sizeof(descriptor)+sizeof(touchDescriptor)+sizeof(sensorDescriptor)];
         size_t size;
-        if(powerKeyOnly){size=sizeof(powerKeyDescriptor);memcpy(combined,powerKeyDescriptor,size);}
-        else if(sensorOnly){size=sizeof(sensorDescriptor);memcpy(combined,sensorDescriptor,size);}
+        if(sensorOnly){size=sizeof(sensorDescriptor);memcpy(combined,sensorDescriptor,size);}
         else if(touchOnly){size=sizeof(touchDescriptor);memcpy(combined,touchDescriptor,size);}
         else{
             size=sizeof(descriptor);memcpy(combined,descriptor,size);
@@ -597,25 +650,40 @@ public:
         // keyboard. This is a matching property, not a client entitlement.
         if(!setProperty("HIDDefaultBehavior",true))return false;
         if(powerKeyOnly) {
-            return setProperty("Built-In",true) &&
-                   setProperty("PrimaryUsagePage",0x0cULL,32) &&
-                   setProperty("PrimaryUsage",0x01ULL,32) &&
-                   setProperty("IOProbeScore",50000ULL,32) &&
-                   IOHIDDevice::start(provider);
+            // Dedicated Consumer Control (0x0C/0x01) service matching in-kernel
+            // IOHIDEventDriver (IOProbeScore = 50000) so physical Power/Volume
+            // single-press wake/lock works without DriverKit swallowing it.
+            if(!setProperty("Built-In",true) ||
+               !setProperty("PrimaryUsagePage",(unsigned long long)0x0c,32) ||
+               !setProperty("PrimaryUsage",(unsigned long long)0x01,32) ||
+               !setProperty("IOProbeScore",(unsigned long long)50000,32)) return false;
+            if(!IOHIDDevice::start(provider))return false;
+            timer=IOTimerEventSource::timerEventSource(this,tick);
+            if(timer && inputLoop->addEventSource(timer)==kIOReturnSuccess) {
+                timer->setTimeoutMS(1000);
+            } else {
+                OSSafeReleaseNULL(timer);
+            }
+            return true;
         }
-        unsigned touch=0;
-        touchEnabled=!sensorOnly && PE_parse_boot_argn("touch-hid",&touch,sizeof(touch)) && touch==1;
+        unsigned touch=0, split=0;
+        PE_parse_boot_argn("touch-split",&split,sizeof(split));
+        touchEnabled=!sensorOnly && !touchOnly && split!=1 && PE_parse_boot_argn("touch-hid",&touch,sizeof(touch)) && touch==1;
         if(sensorOnly) {
             setProperty("Built-In",true);
             setProperty("PrimaryUsagePage",(unsigned long long)0x20,32);
             setProperty("PrimaryUsage",(unsigned long long)0x73,32);
-            setProperty("ReportInterval",(unsigned long long)16667,32);
+            setProperty("ReportInterval",(unsigned long long)100000,32);
+        }
+        if(touchOnly) {
+            setProperty("PrimaryUsagePage",(unsigned long long)0x0d,32);
+            setProperty("PrimaryUsage",(unsigned long long)0x04,32);
         }
         // DigitizerCollectionDispatch: IOHIDEventDriver (setDigitizerProperties) reads it up the service plane and then sends each
         // report's fingers as one digitizer collection with a child per finger. Without it a touch screen gets one event per finger,
         // and backboardd takes each as the whole touch set, so no two fingers are ever down together for UIKit (no pinch, no
         // multi-finger or system gestures).
-        if(touchOnly||touchEnabled){setProperty("Built-In",true);setProperty("DisplayIntegrated",true);setProperty("DigitizerCollectionDispatch",true);}
+        if(touchOnly||touchEnabled){setProperty("Opd2515Digitizer",true);setProperty("Built-In",true);setProperty("DisplayIntegrated",true);setProperty("DigitizerCollectionDispatch",true);}
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         // macOS: WindowServer ties a digitizer to the display whose container ID equals the digitizer's kUSBContainerID (a UUID string,
         // read up the service plane as from a USB device); the built-in display publishes that ID in its EDID (NativeLegacyDisplay.cpp).
@@ -635,8 +703,14 @@ public:
         timer->setTimeoutMS(sensorOnly?5000:1000);return true;
     }
     void stop(IOService *provider) override {
+        if(powerKeyOnly) {
+            if(&native_buttons_set_sink)native_buttons_set_sink(nullptr,this);
+            if(timer){timer->cancelTimeout();inputLoop->removeEventSource(timer);OSSafeReleaseNULL(timer);}
+            IOHIDDevice::stop(provider);
+            return;
+        }
         if((touchOnly||touchEnabled) && &native_touch_set_sink)native_touch_set_sink(nullptr,nullptr);
-        if(ownsButtons && &native_buttons_set_sink)native_buttons_set_sink(nullptr,nullptr);
+        if(ownsButtons && &native_buttons_set_sink)native_buttons_set_sink(nullptr,this);
         if(sensorOnly && &native_accel_set_sink)native_accel_set_sink(nullptr,nullptr);
         if(timer){timer->cancelTimeout();inputLoop->removeEventSource(timer);OSSafeReleaseNULL(timer);}
         IOHIDDevice::stop(provider);
