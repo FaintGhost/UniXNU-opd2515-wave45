@@ -53,7 +53,7 @@ void sm8845_usbcon_register_reset_hook(void (*fn)(void));
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 
 unsigned native_legacy_prepare_report(char *, unsigned);
-extern volatile uint64_t native_ram_block_resident_bytes, native_ram_block_failures;
+extern volatile uint64_t native_ram_block_resident_bytes, native_ram_block_failures, native_ram_block_unmap_pages;
 extern volatile uint64_t native_data_io_write_bytes;
 extern volatile uint32_t native_data_persist_state;
 extern volatile int native_gpu_addon_written, native_gpu_addon_failed;
@@ -1381,10 +1381,10 @@ int opd2515DpuUsbconCmd(const char *line) {
         return 1;
     }
     if (strcmp(arg, "timing") == 0) {
-        sm8845_usbcon_printf("[data] state=%u resident=%llu failures=%llu write_bytes=%llu addon_written=%d addon_failed=%d\r\n",
+        sm8845_usbcon_printf("[data] state=%u resident=%llu failures=%llu write_bytes=%llu addon_written=%d addon_failed=%d unmap_pages=%llu\r\n",
             native_data_persist_state, (unsigned long long)native_ram_block_resident_bytes,
             (unsigned long long)native_ram_block_failures, (unsigned long long)native_data_io_write_bytes,
-            native_gpu_addon_written, native_gpu_addon_failed);
+            native_gpu_addon_written, native_gpu_addon_failed, (unsigned long long)native_ram_block_unmap_pages);
         sm8845_usbcon_printf("[dpu] backlight active=%d requests=%u pct=%d target=%u\r\n",
             opd2515_backlight27_is_active(), opd2515_backlight27_requests(),
             (int)__atomic_load_n(&gBlCurPct, __ATOMIC_ACQUIRE),

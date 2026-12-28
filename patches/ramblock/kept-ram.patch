@@ -1,8 +1,33 @@
 diff --git a/NativeRamBlock.cpp b/NativeRamBlock.cpp
-index f8c6619..2d7bb4e 100644
+index f8c6619..254f966 100644
 --- a/NativeRamBlock.cpp
 +++ b/NativeRamBlock.cpp
-@@ -270,6 +270,27 @@ public:
+@@ -2,6 +2,8 @@
+ #ifndef RAMBLOCK_HOST_TEST
+ #include <IOKit/IOLib.h>
+ #include <IOKit/storage/IOBlockStorageDevice.h>
++#include <IOKit/storage/IOStorage.h>
++#include <libkern/c++/OSBoolean.h>
+ #include <IOKit/storage/IOStorageDeviceCharacteristics.h>
+ #include <IOKit/IOKitKeys.h>
+ #include <IOKit/IODeviceTreeSupport.h>
+@@ -50,6 +52,7 @@ volatile uint64_t native_ram_block_reads = 0;
+ volatile uint64_t native_ram_block_writes = 0;
+ volatile uint64_t native_ram_block_failures = 0;
+ volatile uint64_t native_ram_block_resident_bytes = 0;
++volatile uint64_t native_ram_block_unmap_pages = 0;
+ volatile uint32_t native_ram_block_sparse = 0;
+ volatile uint32_t native_ram_block_seed_released = 0;   // pages of the loader's packed seed returned to the VM
+ uint8_t native_ram_block_seed_sha256[32];
+@@ -100,6 +103,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
+   bool online = false;
+   bool isOnline() const { return __atomic_load_n(&online, __ATOMIC_ACQUIRE); }
+   RamSparseDisk sparse = {};
++  bool keptRamActive = false;
+   // A disk above 2 GiB keeps only the nonzero pages of its seed (SeedDisk.h), in memory proportional to the content, and is served by the
+   // direct (store-backed) path alone: it needs the persistent store open read-write, or its requests fail.
+   SeedDisk big = {};
+@@ -270,6 +274,32 @@ public:
    // asks for Setup (BootWatchdogPolicy.c). It is the only way the store is made anew: a store of another seed, a blank or a damaged one
    // is kept as it is on any other boot.
    static bool discardRequested() { uint32_t v = 0; return PE_parse_boot_argn("data-reset", &v, sizeof v) && (v == 1 || v == 2); }
@@ -25,12 +50,17 @@ index f8c6619..2d7bb4e 100644
 +    IOFree(big.page, entries * sizeof(uint8_t *));
 +    big = {};
 +    isBig = false;
++    keptRamActive = true;
++    OSDictionary *features = OSDictionary::withCapacity(1);
++    if (features && features->setObject(kIOStorageFeatureUnmap, kOSBooleanTrue))
++      setProperty(kIOStorageFeaturesKey, features);
++    OSSafeReleaseNULL(features);
 +    IOLog("NativeRamBlock: kept store untouched, volatile Data enabled (2 GiB resident limit)\n");
 +  }
    void attachStore() {
      if (!gate) return;
      IOLockLock(gate);
-@@ -325,6 +346,7 @@ public:
+@@ -325,6 +355,7 @@ public:
            overlay.active = false;
            IOLog("NativeRamBlock: the persistent store holds no Data of this seed (header %d); kept, Data runs from the seed: "
                  "use Install and boot to start it over\n", overlay.header);
@@ -38,7 +68,47 @@ index f8c6619..2d7bb4e 100644
          } else if (result == persist::Open::Fresh) {
            native_data_persist_state = 3;
            direct = mode == 2;
-@@ -606,10 +628,14 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
+@@ -418,6 +449,39 @@ public:
+   }
+   IOReturn reportRemovability(bool *value) override { *value = false; return kIOReturnSuccess; }
+   IOReturn reportWriteProtection(bool *value) override { *value = false; return kIOReturnSuccess; }
++  IOReturn doUnmap(IOBlockStorageDeviceExtent *ranges, UInt32 count, IOStorageUnmapOptions options) override {
++    if (!gate) return kIOReturnNotReady;
++    if (options & kIOStorageUnmapOptionReserved) return kIOReturnUnsupported;
++    if (count && !ranges) return kIOReturnBadArgument;
++    IOLockLock(gate);
++    if (!isOnline() || !keptRamActive) { IOLockUnlock(gate); return kIOReturnUnsupported; }
++    // Validate the whole request before freeing even one volatile page.
++    for (UInt32 i = 0; i < count; ++i) {
++      if (ranges[i].blockStart > capacity || ranges[i].blockCount > capacity - ranges[i].blockStart) {
++        IOLockUnlock(gate);
++        return kIOReturnBadArgument;
++      }
++    }
++    for (UInt32 i = 0; i < count; ++i) {
++      uint64_t block = ranges[i].blockStart, end = block + ranges[i].blockCount;
++      while (block < end) {
++        uint8_t *&page = sparse.pages[block / 8];
++        const uint64_t offset = block % 8, n = end - block < 8 - offset ? end - block : 8 - offset;
++        if (page && n == 8) {
++          IOFree(page, 4096);
++          page = nullptr;
++          sparse.resident -= 4096;
++          ++native_ram_block_unmap_pages;
++        } else if (page) {
++          bzero(page + offset * 512, n * 512);
++        }
++        block += n;
++      }
++    }
++    native_ram_block_resident_bytes = sparse.resident;
++    IOLockUnlock(gate);
++    return kIOReturnSuccess;
++  }
+   IOReturn doSynchronizeCache() override {
+     if (!isOnline()) return kIOReturnNotReady;
+     // Write through: every changed page is on the medium, with its bitmap bit, before its write completed (PersistOverlay.h).
+@@ -606,10 +670,14 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
    if(sparse.pages||isBig){
      struct Operations {
        IOMemoryDescriptor *buffer;
@@ -55,8 +125,39 @@ index f8c6619..2d7bb4e 100644
      bool write=buffer->getDirection()==kIODirectionOut;
      {
      actual=ramSparseIO(sparse,write,block*512,bytes,ops,noMemory);
+diff --git a/Test/HostIOKit.h b/Test/HostIOKit.h
+index f99ac17..d75c195 100644
+--- a/Test/HostIOKit.h
++++ b/Test/HostIOKit.h
+@@ -29,6 +29,12 @@ using UInt64 = uint64_t;
+ using UInt32 = uint32_t;
+ enum { kIOReturnSuccess, kIOReturnUnsupported, kIOReturnIOError, kIOReturnBadArgument, kIOReturnNotReady,
+        kIOReturnNoMemory, kIOReturnNotWritable, kIODirectionIn, kIODirectionOut, THREAD_UNINT, kSecondScale };
++using IOStorageUnmapOptions = unsigned;
++constexpr unsigned kIOStorageUnmapOptionReserved = 0xfffffffeu;
++struct IOBlockStorageDeviceExtent { UInt64 blockStart, blockCount; };
++constexpr auto kIOStorageFeaturesKey = "IOStorageFeatures";
++constexpr auto kIOStorageFeatureUnmap = "Unmap";
++constexpr bool kOSBooleanTrue = true;
+ struct IOStorageAttributes {};
+ struct IOStorageCompletion { void *target, *parameter; void (*action)(void *, void *, IOReturn, uint64_t); };
+ struct IOMemoryDescriptor {
+@@ -129,10 +135,12 @@ struct OSNumber {
+ struct OSDictionary {
+   static OSDictionary *withCapacity(unsigned) { return new OSDictionary; }
+   bool setObject(const char *, OSString *) { return true; }
++  bool setObject(const char *key, bool value) { return !strcmp(key, kIOStorageFeatureUnmap) && value; }
+   void release() { delete this; }
+ };
+ struct IOService {
+-  void setProperty(const char *, void *) {}
++  bool unmapPublished = false;
++  void setProperty(const char *key, void *) { if (!strcmp(key, kIOStorageFeaturesKey)) unmapPublished = true; }
+   void registerService() { ++published; }
+ };
+ struct IOBlockStorageDevice : IOService {
 diff --git a/Test/virtual-gpt-io.cpp b/Test/virtual-gpt-io.cpp
-index 3a2b260..00ef04e 100644
+index 3a2b260..7aea843 100644
 --- a/Test/virtual-gpt-io.cpp
 +++ b/Test/virtual-gpt-io.cpp
 @@ -53,7 +53,7 @@ unsigned native_ufs_store_gpt_check() {
@@ -68,7 +169,7 @@ index 3a2b260..00ef04e 100644
    *base = 123456;
    store.trace.emplace_back('O', 0, n, Bytes{});
    return 1;
-@@ -569,8 +569,47 @@ static void lifecycle() {
+@@ -569,8 +569,64 @@ static void lifecycle() {
  }
  #endif
  
@@ -94,10 +195,27 @@ index 3a2b260..00ef04e 100644
 +    assert(readDisk(disk, 16, 8) == Bytes(4096));
 +    assert(readDisk(disk, count*8-8, 8) == Bytes(packedSeed.end()-4096, packedSeed.end()));
 +    Bytes data(1024, 0x6a);
-+    if (round < 2) request(disk, kIODirectionOut, 15, 2, data, kIOReturnNotReady);
-+    else {
++    IOBlockStorageDeviceExtent ranges[] = {{16, 8}, {count * 8 - 1, 2}};
++    assert(disk.doUnmap(nullptr, 1, 0) == kIOReturnBadArgument);
++    assert(disk.unmapPublished == (round >= 2));
++    if (round < 2) {
++      assert(disk.doUnmap(ranges, 1, 0) == kIOReturnUnsupported);
++      request(disk, kIODirectionOut, 15, 2, data, kIOReturnNotReady);
++    } else {
 +      writeDisk(disk, 15, data);
 +      assert(readDisk(disk, 15, 2) == data);
++      const auto before = native_ram_block_resident_bytes, freed = native_ram_block_unmap_pages;
++      assert(disk.doUnmap(ranges, 2, 0) == kIOReturnBadArgument);
++      assert(disk.doUnmap(ranges, 1, 2) == kIOReturnUnsupported);
++      assert(readDisk(disk, 15, 2) == data);
++      IOBlockStorageDeviceExtent partial{15, 1};
++      assert(!disk.doUnmap(&partial, 1, 0));
++      assert(readDisk(disk, 15, 1) == Bytes(512) && readDisk(disk, 16, 1) == Bytes(512, 0x6a));
++      assert(!disk.doUnmap(ranges, 1, 1) && !disk.doUnmap(ranges, 1, 0));
++      assert(native_ram_block_resident_bytes == before - 4096 && native_ram_block_unmap_pages == freed + 1);
++      assert(readDisk(disk, 16, 8) == Bytes(4096));
++      writeDisk(disk, 15, data);
++      assert(readDisk(disk, 15, 2) == data && native_ram_block_resident_bytes == before);
 +      assert(!disk.doSynchronize(0, 0, 0));
 +    }
 +    finish(disk);
