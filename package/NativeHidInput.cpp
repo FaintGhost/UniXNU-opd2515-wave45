@@ -51,6 +51,13 @@ static const unsigned char descriptor[]={
     0x75,0x01,0x95,0x04,0x81,0x02,
     0x75,0x04,0x95,0x01,0x81,0x03,0xc0
 };
+// ShengHidInput 57ad33a: expose physical buttons on a built-in Consumer Control service.
+static const unsigned char powerKeyDescriptor[]={
+    0x05,0x0c,0x09,0x01,0xa1,0x01,0x85,0x02,
+    0x09,0x40,0x09,0x30,0x09,0xe9,0x09,0xea,0x15,0x00,0x25,0x01,
+    0x75,0x01,0x95,0x04,0x81,0x02,
+    0x75,0x04,0x95,0x01,0x81,0x03,0xc0
+};
 // Report 3: ten-finger Touch Screen collection (Tip Switch, Touch Valid, Contact Identifier, X, Y per finger, then Contact Count).
 // Touch Valid (0x47) is the finger confidence: IOHIDEventDriver turns a finger transducer whose value is 0 into a hand (palm), which
 // multi-finger and system edge gestures ignore, so every finger, down or lifting, sends 1.
@@ -272,6 +279,8 @@ class NativeHidInput : public IOHIDDevice {
     // (Digitizer/Touch Screen) and the Built-In flag, which a combined keyboard-first descriptor would not provide.
     bool touchOnly=false;
     bool sensorOnly=false;
+    bool powerKeyOnly=false;
+    bool ownsButtons=false;
     bool eventDriverFound=false;
     IOReturn submitReport(IOMemoryDescriptor *report) {
 #if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
@@ -375,12 +384,16 @@ class NativeHidInput : public IOHIDDevice {
     static IOReturn buttonsAction(OSObject *owner,void *mask,void *,void *,void *) {
         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return kIOReturnSuccess;
         self->buttons=static_cast<uint8_t>(uintptr_t(mask)&0xe);
-        if(!self->hasEventDriverCached())return kIOReturnSuccess;
+        if(!self->hasEventDriverCached()) {
+            sm8845_usbcon_printf("[btn] hid split=%u mask=%u driver=0\r\n",self->powerKeyOnly?1u:0u,unsigned(self->buttons));
+            return kIOReturnSuccess;
+        }
         unsigned char report[]={2,static_cast<unsigned char>((self->down?1:0)|self->buttons)};
         IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
         IOReturn result=buffer?self->submitReport(buffer):kIOReturnNoMemory;
         OSSafeReleaseNULL(buffer);
         native_hid_input_observed(4,result);
+        sm8845_usbcon_printf("[btn] hid split=%u mask=%u rc=0x%x\r\n",self->powerKeyOnly?1u:0u,unsigned(self->buttons),unsigned(result));
         return kIOReturnSuccess;
     }
     struct SensorSample { int16_t gx, gy, gz; int32_t orient; };
@@ -486,14 +499,33 @@ class NativeHidInput : public IOHIDDevice {
 public:
     void setTouchOnly() {touchOnly=true;}
     void setSensorOnly() {sensorOnly=true;}
+    void bindButtons(IOService *provider) {
+        if(!&native_buttons_set_sink)return;
+        NativeHidInput *target=this;
+        unsigned split=0;
+        if(PE_parse_boot_argn("key-split",&split,sizeof(split)) && split==1) {
+            NativeHidInput *keys=new NativeHidInput;
+            if(keys)keys->powerKeyOnly=true;
+            bool attached=keys && keys->init() && keys->attach(provider);
+            if(attached && keys->start(provider))target=keys;
+            else {
+                if(attached)keys->detach(provider);
+                OSSafeReleaseNULL(keys);
+            }
+        }
+        target->ownsButtons=true;
+        native_buttons_set_sink(&NativeHidInput::buttonsNotify,target);
+        sm8845_usbcon_printf("[btn] hid split=%u registered\r\n",target->powerKeyOnly?1u:0u);
+    }
     IOWorkLoop *getWorkLoop() const override {return inputLoop;}
-    OSString *newTransportString() const override {return OSString::withCString(sensorOnly?"SPU":touchOnly?"SPI":"Virtual");}
-    OSString *newProductString() const override {return OSString::withCString(sensorOnly?"Offline HID motion sensors":touchOnly?"Offline touch digitizer":"Offline HID input probe");}
+    OSString *newTransportString() const override {return OSString::withCString(powerKeyOnly?"SPMI":sensorOnly?"SPU":touchOnly?"SPI":"Virtual");}
+    OSString *newProductString() const override {return OSString::withCString(powerKeyOnly?"Native Consumer Power/Volume Keys":sensorOnly?"Offline HID motion sensors":touchOnly?"Offline touch digitizer":"Offline HID input probe");}
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
         if(!out)return kIOReturnBadArgument;
         unsigned char combined[sizeof(descriptor)+sizeof(touchDescriptor)+sizeof(sensorDescriptor)];
         size_t size;
-        if(sensorOnly){size=sizeof(sensorDescriptor);memcpy(combined,sensorDescriptor,size);}
+        if(powerKeyOnly){size=sizeof(powerKeyDescriptor);memcpy(combined,powerKeyDescriptor,size);}
+        else if(sensorOnly){size=sizeof(sensorDescriptor);memcpy(combined,sensorDescriptor,size);}
         else if(touchOnly){size=sizeof(touchDescriptor);memcpy(combined,touchDescriptor,size);}
         else{
             size=sizeof(descriptor);memcpy(combined,descriptor,size);
@@ -538,6 +570,13 @@ public:
         // Request the normal generic HID event personality for this owned
         // keyboard. This is a matching property, not a client entitlement.
         if(!setProperty("HIDDefaultBehavior",true))return false;
+        if(powerKeyOnly) {
+            return setProperty("Built-In",true) &&
+                   setProperty("PrimaryUsagePage",0x0cULL,32) &&
+                   setProperty("PrimaryUsage",0x01ULL,32) &&
+                   setProperty("IOProbeScore",50000ULL,32) &&
+                   IOHIDDevice::start(provider);
+        }
         unsigned touch=0;
         touchEnabled=!sensorOnly && PE_parse_boot_argn("touch-hid",&touch,sizeof(touch)) && touch==1;
         if(sensorOnly) {
@@ -564,7 +603,6 @@ public:
         if(touchOnly||touchEnabled) {
             if(&native_touch_set_sink)native_touch_set_sink(&NativeHidInput::touchNotify,this);
         }
-        if(!touchOnly && !sensorOnly && &native_buttons_set_sink)native_buttons_set_sink(&NativeHidInput::buttonsNotify,this);
         if(sensorOnly && &native_accel_set_sink)native_accel_set_sink(&NativeHidInput::sensorNotify,this);
         setProperty("OfflineInputProbe",true);
         if(!sensorOnly)native_hid_input_observed(2,0);
@@ -572,7 +610,7 @@ public:
     }
     void stop(IOService *provider) override {
         if((touchOnly||touchEnabled) && &native_touch_set_sink)native_touch_set_sink(nullptr,nullptr);
-        if(!touchOnly && !sensorOnly && &native_buttons_set_sink)native_buttons_set_sink(nullptr,nullptr);
+        if(ownsButtons && &native_buttons_set_sink)native_buttons_set_sink(nullptr,nullptr);
         if(sensorOnly && &native_accel_set_sink)native_accel_set_sink(nullptr,nullptr);
         if(timer){timer->cancelTimeout();inputLoop->removeEventSource(timer);OSSafeReleaseNULL(timer);}
         IOHIDDevice::stop(provider);
@@ -581,5 +619,8 @@ public:
 };
 OSDefineMetaClassAndStructors(NativeHidInput,IOHIDDevice)
 extern "C" IOService *native_hid_input_allocate(void) {return new NativeHidInput;}
+extern "C" void native_hid_bind_buttons(IOService *device, IOService *provider) {
+    if(auto *input=OSDynamicCast(NativeHidInput,device))input->bindButtons(provider);
+}
 extern "C" IOService *native_hid_touch_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setTouchOnly();return device;}
 extern "C" IOService *native_hid_sensor_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setSensorOnly();return device;}

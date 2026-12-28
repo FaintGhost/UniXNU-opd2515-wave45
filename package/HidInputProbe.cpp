@@ -15,6 +15,7 @@
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidInput.cpp");
 extern "C" IOService *native_hid_input_allocate(void);
+extern "C" void native_hid_bind_buttons(IOService *, IOService *);
 extern "C" IOService *native_hid_touch_allocate(void);
 extern "C" IOService *native_hid_sensor_allocate(void);
 extern "C" {
@@ -236,6 +237,7 @@ void native_hid_input_probe(void) {
                         OSSafeReleaseNULL(device);native_hid_input_object=0;
                     }
                     if(started) {
+                        native_hid_bind_buttons(device,resource);
                         thread_t guard=nullptr;
                         if(kernel_thread_start(digitizerPairGuard,device,&guard)==KERN_SUCCESS)thread_deallocate(guard);
                     }
