@@ -7381,6 +7381,7 @@ extern "C" void opd2515_wifi_run_cmd(const char *subcmd) {
                              gWifi.rxSaQueryCount, gWifi.enterpriseEarlyKeyDrops, gWifi.enterpriseEapolTxReject,
                              gWifi.eapolFrom.foreign);
         wifiDumpEventStats();
+        opd2515_wifi_net_dump_stats();
         static char sDiagBuf[512];
         opd2515_wifi_format_diag(sDiagBuf, sizeof(sDiagBuf));
         sm8845_usbcon_printf("[wifi] diag: %s\r\n", sDiagBuf);

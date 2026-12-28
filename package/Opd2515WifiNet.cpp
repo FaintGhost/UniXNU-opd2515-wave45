@@ -1298,12 +1298,11 @@ extern "C" void opd2515_wifi_net_dump_stats(void) {
         }
     }
     sm8845_usbcon_printf(
-        "[wifi-net] stats: pwr=%u sup=%u flags=0x%x rxDeliv=%u rxErr=%u txDeliv=%u txErr=%u arp=%u dhcp=%u icmp=%u dhcpIp=%u.%u.%u.%u bsdIp=%u.%u.%u.%u(%u)\r\n",
+        "[wifi-net] stats: pwr=%u sup=%u flags=0x%x rxDeliv=%u rxErr=%u txDeliv=%u txErr=%u arp=%u dhcp=%u icmp=%u ipv4=%u dhcp_match=%u\r\n",
         gNet.power ? 1u : 0u, gNet.linkSuppressed ? 1u : 0u, flags,
         gNet.rxDelivered, gNet.rxErrors, gNet.txDelivered, gNet.txErrors,
         gNet.arpLogCnt, gNet.dhcpLogCnt, gNet.icmpLogCnt,
-        gNet.dhcpIp[0], gNet.dhcpIp[1], gNet.dhcpIp[2], gNet.dhcpIp[3],
-        bsdIp[0], bsdIp[1], bsdIp[2], bsdIp[3], hasBsdIp ? 1u : 0u);
+        hasBsdIp ? 1u : 0u, hasBsdIp && !memcmp(bsdIp, gNet.dhcpIp, sizeof(bsdIp)) ? 1u : 0u);
 }
 
 extern "C" bool opd2515_wifi_net_is_attached(void) {

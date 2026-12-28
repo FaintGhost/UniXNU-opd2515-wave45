@@ -1,5 +1,5 @@
 diff --git a/NativeRamBlock.cpp b/NativeRamBlock.cpp
-index f8c6619..254f966 100644
+index f8c6619..b1420fe 100644
 --- a/NativeRamBlock.cpp
 +++ b/NativeRamBlock.cpp
 @@ -2,6 +2,8 @@
@@ -94,7 +94,7 @@ index f8c6619..254f966 100644
 +          IOFree(page, 4096);
 +          page = nullptr;
 +          sparse.resident -= 4096;
-+          ++native_ram_block_unmap_pages;
++          __atomic_fetch_add(&native_ram_block_unmap_pages, 1, __ATOMIC_RELAXED);
 +        } else if (page) {
 +          bzero(page + offset * 512, n * 512);
 +        }
