@@ -14,32 +14,35 @@ Clean-room open-source **UniXNU Format-2** device repository for booting native 
 
 ---
 
-## Current Hardware Status (`wave45-allinone`)
+## Current Hardware Status (`wave45-allinone` / `main`)
 
-### Verified Working on Real Hardware (6 GiB mode, live iPadOS 27 desktop)
+### Wave 4+5 Daily-Driver Stack (iPadOS 27.0.1 `24A446`)
 
 | Subsystem | Status | Notes |
 | --- | --- | --- |
 | **Dual-Boot & Storage** | Working | Untethered dual-boot on `p17 unixnu_esp` (`0700`, 4096 B FAT32); `SHNGROOT v2` / `SHNGDATA` on `p16` (`NativeUfs` + `NativeRamBlock`); Android 16 untouched |
 | **CPU & SMP** | Working | 8/8 Oryon SMP + `6+2 AMP Edge` scheduler (`0033` / `0060`) |
-| **Debug Console** | Working | USB-C DWC3 CDC-ACM polled serial console (`usbcon=1`) |
-| **Adreno 829 GPU** | Working | Metal/Turnip (`NativeAdrenoMetal.bundle`), DCVS (195–1225 MHz), IFPC, LLCC |
-| **Display & DPU 13.0** | Working | Direct Scanout (1680×2520, 120 Hz ProMotion), hardware VBlank IRQ (`INTF_1 RD_PTR` on GIC SPI 83), BOE XN254 OLED DCS brightness & corner-radius mask |
-| **Touch & Buttons** | Working | Goodix `GT9966` 20 MHz SPI native HID touch, power/volume keys, `opd-dynvol=1` orientation-adaptive volume hook |
-| **Wi-Fi 7 (`WCN7750`)** | Partial | `en0` + `awdl0` attach; hardware scans real 2.4/5 GHz WPA3 APs via `s6 wifi scan` (see WIP for Settings toggle) |
+| **Memory (`~10 GiB` FullRAM)** | Testing | Default entry boots `~10 GiB` (`reclaim-bs=1`, `window=0x280000000`, `opd2515-high-memory-zone-va.patch`); `6 GiB` (`window-auto=0 memory-outside=0`) kept as safe fallback |
+| **Debug Console** | Working | USB-C DWC3 CDC-ACM polled serial console (`usbcon=1`) with enumeration-safe screen-off polling |
+| **Adreno 829 GPU** | Working | Metal/Turnip (`NativeAdrenoMetal.bundle`), DCVS (195–1225 MHz), IFPC, LLCC, `NativeSandboxGrantProcess` wildcard |
+| **Display, Backlight & Lock/Wake** | Working | Direct Scanout (1680×2520, 120 Hz ProMotion), hardware VBlank IRQ (`INTF_1 RD_PTR` on GIC SPI 83), 20-step Gamma-2.0 OLED lock fade-out, steady-brightness restore (fixes wake-at-5% dim trap) |
+| **Touch, Multitasking & Buttons** | Working | Goodix `GT9966` 20 MHz SPI native HID touch, relaxed edge-tip palm/satellite thresholds for bottom-edge multitasking swipe-up, non-blocking Power button (45 ms minimum HID pulse + 650 ms fallback), `opd-dynvol=1` |
+| **Hardware Deep Sleep & Tap-to-Wake** | Testing | `Opd2515Sleep` (`platform-sleep=1`, `AOSD/CXSD`) with unified QUP1 SE4 SPI/DMA quiescence gate + `TLMM GPIO 55 (TS_IRQ)` → `PDC PIN 182` (`GIC SPI 506`, `INTID 538`) + Goodix `GT9966` `0xA6` Single-Tap gesture wake (storm-guarded, `GPIO 161` hardware reset exit; `opd-sleep-touch=0` / `touch-deep-wake=0` opt-out) |
+| **Wi-Fi 7 (`WCN7750`)** | Working | `en0` + `awdl0`, Settings Wi-Fi toggle and live WPA3 AP join verified |
 | **Bluetooth 5.4** | Working | WCN7750 Orne 3.2 Mbaud + Skywalk `UART.SK` + `/dev/cu.BLTH` |
-| **Audio** | Working | ADSP AudioReach MI2S1 + dual `TFA9866` stereo speakers + `WCD9378` dual microphones + `ShengAudio.driver` |
+| **Audio** | Working | ADSP AudioReach MI2S1 + dual `TFA9866` stereo speakers + `WCD9378` dual microphones + `ShengAudio.driver` with 60 ms low-latency ring and partial-period drain for lock/keyboard system sounds |
+| **Sensors & Auto-Rotation** | Testing | Private `OPDSNSR1` registry (`/odm/etc/sensor/` + persist), Apple Vendor Motion `0xFF0C` (`0x64..0x6A`) Report 6 alongside Tilt Report 5 (independent delivery tracking) |
+| **Icon Rendering & Locale** | Testing | `iconservicesagent` forced to CPU software rendering (`FORCE_SOFTWARE_RENDERER=1`, `CI_ENABLE_METAL_GPU=0`) with bounded-depth symlink-safe icon cache purge; `zh-Hans-CN` default locale seed |
 | **Battery, Power & Pencil** | Working | PMIC-GLINK battery/charging/USB-C UCSI, 67W SuperVOOC & 80% limit hooks, OPPO Pencil charger (`0x5806`) |
-| **Thermal & Frequency** | Working | SCMI EPSS CPU frequency governor + 49-channel TSENS & shell NTC thermal management |
+| **Thermal & Frequency** | Working | SCMI EPSS CPU frequency governor + 49-channel TSENS & shell NTC thermal management (yields PSCI mode to `Opd2515Sleep`) |
 | **Crypto / Media / Overlays** | Working | SoftwareAES, Iris VPU / VideoToolbox hooks, AppleAuthStore / MusicBridge / AppSync overlays |
 
 ### Active Work in Progress (Contributions Welcome)
 
-- **~10 GiB Full RAM on 4K-page XNU 25.5**: Investigating `window=0x280000000` with `opd2515-high-memory-zone-va.patch` and excluded-range early VM init (`6 GiB` with `window-auto=0 memory-outside=0` is the current proven baseline).
-- **Settings Wi-Fi Toggle & AirDrop / Handoff / Hotspot UI**: Commit `33b1958` implemented `IO80211APIUserClient`, `IO80211P2PInterface`, and `G97/S389/S566` ioctls (now returning `rc=0` over `usbcon`); full desktop toggle/join verification pending.
-- **Persistent Second-Boot Stability**: Investigating an Apple-logo stall (`dpu flips=95`, `bluetoothd` not launched) observed on subsequent persistent (`data-persist=2`) boots.
-- **4-Way Auto-Rotation & Dynamic Volume**: Extending `scripts/pack-opd2515-sensors.py` to also capture `/odm/etc/sensor/` (`json_list` and board-specific sensor configs) into the private `OPDSNSR1` `sensors_registry.bin` archive so ADSP resolves SUIDs.
-- **UX & Cold-Boot Speed**: Smooth OLED brightness fade-out animation before panel ULPS on screen lock, plus cold-boot acceleration (`cs-lazy=1`, ARMv8 hardware SHA-256).
+- **Apple ID Post-2FA Sign-In**: 2FA challenge displays normally; final verification step under live testing with expanded `vmm-hide`, re-enabled `familycircled`/`passd`, and extended `opd2515-ui-exit-status.patch` daemon coverage.
+- **Overnight Hardware Deep Sleep (`AOSD/CXSD`) & Single-Tap PDC 182 Wake**: Measuring real overnight battery drain (`< 2%` target) and verifying `GPIO 55 / PDC 182` single-tap wake responsiveness & storm guard on hardware.
+- **Native `Camera.app` & Control Center Torch**: Kernel `Opd2515Camera` / `Opd2515Flash` probes are live; full native iPadOS userspace support requires Apple `cameracaptured` / `H13ISP` protocol emulation (future milestone).
+- **UX & Cold-Boot Speed**: Further cold-boot acceleration (`cs-lazy=1`, ARMv8 hardware SHA-256).
 
 ---
 
@@ -47,10 +50,11 @@ Clean-room open-source **UniXNU Format-2** device repository for booting native 
 
 - **Wave 1 (Done)**: arm64e XNU `12377.121.6` kernel, 8/8 Oryon SMP, 16 KiB user VA alignment, GOP framebuffer, `ShengUfs` (`unixnu_ipados` → `unixnu` fallback), APFS Data seed with automatic UUID binding, BDS-patched `UniXNU` + `DarwinBoot.efi`.
 - **Wave 2 (Done)**: `QcomGeniSpi` + Goodix `GT9966` touch (`hid-device-24A446.json`), buttons, USB-C CDC-ACM console (`usbcon=1`).
-- **Wave 3 / 3b (Done — `main` baseline)**: Adreno 829 GPU Metal/Turnip, DPU 13.0 120 Hz scanout & backlight, AppSync, proven 6 GiB desktop.
-- **Wave 4+5 All-In-One (Active — `wave45-allinone`)**: Full daily-driver stack (Wi-Fi 7/AWDL, BT 5.4, dual stereo speakers & dual mic, battery/fastchg/Pencil, `6+2 AMP Edge` + SCMI thermal, lock/wake GOP black wipe, AppleAuthStore/MusicBridge), including key engineering fixes:
+- **Wave 3 / 3b (Done)**: Adreno 829 GPU Metal/Turnip, DPU 13.0 120 Hz scanout & backlight, AppSync, proven 6 GiB desktop.
+- **Wave 4+5 All-In-One (Merged to `main` — `51a5bb1`)**: Full daily-driver stack (Wi-Fi 7/AWDL, BT 5.4, dual stereo speakers & dual mic with lock-sound drain, battery/fastchg/Pencil, `6+2 AMP Edge` + SCMI thermal, lock/wake OLED fade & steady brightness restore, non-blocking Power button, `0xFF0C` auto-rotation, relaxed multitasking edge palms, `iconservicesagent` CPU rendering + symlink-safe cache purge, `zh-Hans-CN` seed, `~10 GiB` FullRAM default, hardware `AOSD/CXSD` deep sleep with `GPIO 55 / PDC 182` + `GT9966` `0xA6` Single-Tap wake, AppleAuthStore/MusicBridge), including key engineering fixes:
   - **`6041290`**: Moved ~1 MiB of static driver BSS to lazy heap allocation so `com.apple.kernel __DATA` stays within the `1,952 KiB` `24A446` slot (`1,856 KiB` used, preventing `__NATIVE_DATA` overflow and the `arm_vm_init.c:2066` assert).
   - **`1e6b62c`**: Replaced `bzero()` (`dc zva`) on Device-nGnRE GOP `bootMapping` with aligned `volatile` store loops + `dsb sy` to eliminate the `_bzero+0x48` unaligned kernel data abort.
+  - **`00bf283` / `51a5bb1`**: Added verified `GPIO 55 / PDC 182` + `GT9966` `0xA6` Single-Tap deep-sleep wake, resolved all Codex cross-review findings (unified QUP1 SPI quiescence gate, removed screen-off forced `gpu_park`, locked audio-sleep epoch, deferred mic clock release, partial-period audio drain, fade abort/ALS steady tracking, `ThermalPower` PSCI init-race fix, symlink-safe paginated cache purge, enumeration-safe `usbcon`), and synced cloud build fixes (`kSaysAgain=7`, weak `opd2515_buttons_is_screen_off`).
 
 ---
 

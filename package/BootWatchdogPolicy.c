@@ -7,9 +7,14 @@
 #include <sys/sysproto.h>
 #include <sys/fcntl.h>
 #include <sys/stat.h>
+#include <sys/vnode.h>
+#include <sys/uio.h>
+#include <sys/dirent.h>
+#include <kern/kalloc.h>
 #include <pexpert/pexpert.h>
 
 extern void boot_log_startup_result(const char *, int) __attribute__((weak_import));
+extern void sm8845_usbcon_printf(const char *, ...) __printflike(1, 2) __attribute__((weak_import));
 static int policy_step(const char *stage, int result) {
  if (&boot_log_startup_result) boot_log_startup_result(stage, result);
  return result;
@@ -48,9 +53,9 @@ static const char lite_jobs[]=
 static const char auth_lite_jobs[]=
  "com.apple.locationd,com.apple.CommCenter,"
  "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,"
- "com.apple.findmy.findmybeaconingd,com.apple.familycircled,com.apple.financed,com.apple.softwareupdateservicesd,"
+ "com.apple.findmy.findmybeaconingd,com.apple.financed,com.apple.softwareupdateservicesd,"
  "com.apple.ndoagent,com.apple.biomesyncd,com.apple.eyereliefd,"
- "com.apple.fairplayd.A2,com.apple.passd,com.apple.mobile.obliteration,com.apple.coreduetd,"
+ "com.apple.fairplayd.A2,com.apple.mobile.obliteration,com.apple.coreduetd,"
  "com.apple.aonsensed,com.apple.seputil,"
  "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
  "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd";
@@ -92,7 +97,7 @@ char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchd
     " dpu-hw-vblank=1 opd-dispidle=1 opd-quiet=1 opd-gpu-restart=1"
     " bluetooth=1 audio=5 vt-paravirt=1 opd-stage7=2 opd-fastchg=61"
     " ios-auth-compat=1 ios-store-compat=1 music-bridge=1"
-    " vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd"
+    " vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,appleaccountd,accountsd,Preferences,cdpd,cloudd,apsd,identityservicesd,mobileactivationd,familycircled,passd,ind,Setup,PurpleBuddy,AppStore,appstored,itunesstored,amsaccountsd,amsengagementd,bluetoothd,BlueTool,sharingd,rapportd,wifip2pd"
 #endif
     ;
 static char policy[2048],jobs[200],enable_jobs[200];
@@ -135,6 +140,7 @@ static const char zh_locale_plist[] =
  "<plist version=\"1.0\"><dict>\n"
  "<key>AppleLanguages</key><array><string>zh-Hans-CN</string><string>en</string></array>\n"
  "<key>AppleLocale</key><string>zh_CN</string>\n"
+ "<key>AppleKeyboards</key><array><string>zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=Automatic</string><string>en_US@sw=QWERTY;hw=Automatic</string></array>\n"
  "<key>CAEnableDeepFramebuffer</key><false/>\n"
  "<key>CAEnableFramebufferCompression</key><false/>\n"
  "<key>CAEnableIOSurfaceCompression</key><false/>\n"
@@ -147,7 +153,7 @@ static int opd2515_init_zh_hans_locale(proc_t p, uint64_t scratch) {
  PE_parse_boot_argn("locale-zh", &locale_zh, sizeof(locale_zh));
  if (locale_zh != 1) return 0;
 
- const char *marker = "/private/var/ngpu/locale-zh-hans-1";
+ const char *marker = "/private/var/ngpu/locale-zh-hans-2";
  int32_t result = 0;
  int err = copyout(marker, scratch, strlen(marker) + 1);
  if (err) return err;
@@ -170,6 +176,12 @@ static int opd2515_init_zh_hans_locale(proc_t p, uint64_t scratch) {
   struct mkdir_args md = {.path = scratch, .mode = 0755};
   err = mkdir(p, &md, &result);
   if (err && err != EEXIST) return err;
+ }
+
+ const char *stale = "/private/var/mobile/Library/Preferences/.GlobalPreferences_m.plist";
+ if (copyout(stale, scratch, strlen(stale) + 1) == 0) {
+  struct unlink_args rm = {.path = scratch};
+  (void)unlink(p, &rm, &result);
  }
 
  const char *prefs = "/private/var/mobile/Library/Preferences/.GlobalPreferences.plist";
@@ -220,12 +232,144 @@ static int opd2515_init_zh_hans_locale(proc_t p, uint64_t scratch) {
   }
  }
  printf("opd2515 locale init (zh-Hans-CN): %d\n", err);
+ if (&sm8845_usbcon_printf) sm8845_usbcon_printf("[boot] locale zh-Hans-CN init rc=%d\r\n", err);
  return err;
 }
 
-// One-shot icon cache invalidation so iconservicesagent regenerates sidebar icons with CPU rendering.
+#ifdef VNODE_LOOKUP_NOFOLLOW_ANY
+#define OPD_LOOKUP_NOFOLLOW VNODE_LOOKUP_NOFOLLOW_ANY
+#else
+#define OPD_LOOKUP_NOFOLLOW VNODE_LOOKUP_NOFOLLOW
+#endif
+
+static int opd2515_list_dir_names(const char *path, char (*names)[64], unsigned max, unsigned *found, int *truncated) {
+ vfs_context_t ctx = vfs_context_current();
+ vnode_t vp = NULLVP;
+ *found = 0;
+ if (truncated) *truncated = 0;
+ int err = vnode_lookup(path, OPD_LOOKUP_NOFOLLOW, &vp, ctx);
+ if (err) return err;
+ if (!vnode_isdir(vp)) {
+  vnode_put(vp);
+  return ENOTDIR;
+ }
+ char *buffer = kalloc_data(4096, Z_WAITOK);
+ uio_t uio = buffer ? uio_create(1, 0, UIO_SYSSPACE, UIO_READ) : NULL;
+ if (!uio) {
+  if (buffer) kfree_data(buffer, 4096);
+  vnode_put(vp);
+  return ENOMEM;
+ }
+ const size_t min_rec = __builtin_offsetof(struct dirent, d_name);
+ int eof = 0;
+ while (!eof && *found < max) {
+  uio_reset(uio, uio_offset(uio), UIO_SYSSPACE, UIO_READ);
+  uio_addiov(uio, CAST_USER_ADDR_T(buffer), 4096);
+  int entries = 0;
+  err = VNOP_READDIR(vp, uio, 0, &eof, &entries, ctx);
+  if (err) break;
+  size_t used = (size_t)(4096 - uio_resid(uio));
+  if (!used) break;
+  for (size_t at = 0; at + min_rec <= used && *found < max;) {
+   const struct dirent *entry = (const struct dirent *)(buffer + at);
+   if (entry->d_reclen < min_rec || entry->d_reclen > used - at) {
+    err = EIO;
+    break;
+   }
+   const size_t max_name = entry->d_reclen - min_rec;
+   if (entry->d_namlen >= max_name) {
+    err = EIO;
+    break;
+   }
+   const int dot = entry->d_namlen > 0 && entry->d_name[0] == '.' &&
+    (entry->d_namlen == 1 || (entry->d_namlen == 2 && entry->d_name[1] == '.'));
+   if (!dot && entry->d_namlen > 0) {
+    if (entry->d_namlen < 64) {
+     memcpy(names[*found], entry->d_name, entry->d_namlen);
+     names[(*found)++][entry->d_namlen] = 0;
+    } else if (truncated) {
+     *truncated = 1;
+    }
+   }
+   at += entry->d_reclen;
+  }
+  if (err) break;
+ }
+ if (!eof && truncated) *truncated = 1;
+ uio_free(uio);
+ kfree_data(buffer, 4096);
+ vnode_put(vp);
+ return err;
+}
+
+// Bounded-depth recursive delete (no symlink traversal; paths kept strictly < 256 B in scratch+0x000).
+static int opd2515_rm_tree(proc_t p, uint64_t scratch, const char *path, int depth, int *removed) {
+ if (depth > 4 || strlen(path) >= 256) return ENAMETOOLONG;
+ vfs_context_t ctx = vfs_context_current();
+ vnode_t vp = NULLVP;
+ int err = vnode_lookup(path, OPD_LOOKUP_NOFOLLOW, &vp, ctx);
+ if (err == ENOENT) return 0;
+ if (err) return err;
+ const bool is_dir = vnode_isdir(vp);
+ const bool is_lnk = vnode_islnk(vp);
+ vnode_put(vp);
+ int32_t result = 0;
+ if (is_lnk || !is_dir) {
+  err = copyout(path, scratch, strlen(path) + 1);
+  if (err) return err;
+  struct unlink_args rm = {.path = scratch};
+  err = unlink(p, &rm, &result);
+  if (!err && removed) (*removed)++;
+  return err == ENOENT ? 0 : err;
+ }
+ char (*names)[64] = kalloc_data(64 * 64, Z_WAITOK);
+ char *child = kalloc_data(256, Z_WAITOK);
+ if (!names || !child) {
+  if (names) kfree_data(names, 64 * 64);
+  if (child) kfree_data(child, 256);
+  return ENOMEM;
+ }
+ int first_err = 0;
+ for (int batch = 0; batch < 16; ++batch) {
+  unsigned count = 0;
+  int truncated = 0;
+  int lerr = opd2515_list_dir_names(path, names, 64, &count, &truncated);
+  if (lerr == ENOENT) break;
+  if (lerr) {
+   if (!first_err) first_err = lerr;
+   break;
+  }
+  if (count == 0) {
+   if (truncated && !first_err) first_err = ENAMETOOLONG;
+   break;
+  }
+  for (unsigned i = 0; i < count; ++i) {
+   int n = snprintf(child, 256, "%s/%s", path, names[i]);
+   if (n <= 0 || n >= 256) {
+    if (!first_err) first_err = ENAMETOOLONG;
+    continue;
+   }
+   int cerr = opd2515_rm_tree(p, scratch, child, depth + 1, removed);
+   if (cerr && !first_err) first_err = cerr;
+  }
+  if (!truncated || first_err) break;
+ }
+ kfree_data(child, 256);
+ kfree_data(names, 64 * 64);
+ if (first_err) return first_err;
+ err = copyout(path, scratch, strlen(path) + 1);
+ if (err) return err;
+ struct rmdir_args rmd = {.path = scratch};
+ err = rmdir(p, &rmd, &result);
+ if (!err && removed) (*removed)++;
+ return err == ENOENT ? 0 : err;
+}
+
+// One-shot icon cache invalidation so iconservicesagent regenerates sidebar icons cleanly with CPU rendering.
+// Previous versions called unlink() on directory /Library/Caches/com.apple.iconservices.store (EISDIR) and
+// missed /private/var/folders/*/*/C/com.apple.iconservices*.
 static int opd2515_reset_icon_cache_once(proc_t p, uint64_t scratch) {
- const char *marker = "/private/var/ngpu/icon-cache-reset-2";
+ const char *marker = "/private/var/ngpu/icon-cache-reset-3";
  int32_t result = 0;
  int err = copyout(marker, scratch, strlen(marker) + 1);
  if (err) return err;
@@ -235,34 +379,83 @@ static int opd2515_reset_icon_cache_once(proc_t p, uint64_t scratch) {
   (void)sys_close(p, &cl, &result);
   return 0;
  }
+ int removed = 0;
+ int purge_err = 0;
  static const char *const targets[] = {
   "/private/var/db/unixnu/icon-cache-build",
-  "/private/var/mobile/Library/Caches/com.apple.iconservices.store",
   "/Library/Caches/com.apple.iconservices.store",
+  "/private/var/mobile/Library/Caches/com.apple.iconservices.store",
+  "/private/var/mobile/Library/Caches/com.apple.iconservices",
  };
  for (unsigned i = 0; i < sizeof(targets) / sizeof(targets[0]); ++i) {
-  if (copyout(targets[i], scratch, strlen(targets[i]) + 1) == 0) {
-   struct unlink_args rm = {.path = scratch};
-   (void)unlink(p, &rm, &result);
+  int terr = opd2515_rm_tree(p, scratch, targets[i], 0, &removed);
+  if (terr && !purge_err) purge_err = terr;
+ }
+ char (*buckets)[64] = kalloc_data(32 * 64, Z_WAITOK);
+ char (*subs)[64] = kalloc_data(64 * 64, Z_WAITOK);
+ char *pbuf = kalloc_data(256, Z_WAITOK);
+ if (!buckets || !subs || !pbuf) {
+  if (!purge_err) purge_err = ENOMEM;
+ } else {
+  unsigned nb = 0;
+  int btrunc = 0;
+  int berr = opd2515_list_dir_names("/private/var/folders", buckets, 32, &nb, &btrunc);
+  if (berr && berr != ENOENT && !purge_err) purge_err = berr;
+  if (btrunc && !purge_err) purge_err = ENOSPC;
+  if (berr == 0) {
+   for (unsigned i = 0; i < nb; ++i) {
+    if (strcmp(buckets[i], "zz") == 0) continue;
+    int bn = snprintf(pbuf, 256, "/private/var/folders/%s", buckets[i]);
+    if (bn <= 0 || bn >= 256) {
+     if (!purge_err) purge_err = ENAMETOOLONG;
+     continue;
+    }
+    unsigned ns = 0;
+    int strunc = 0;
+    int serr = opd2515_list_dir_names(pbuf, subs, 64, &ns, &strunc);
+    if (serr && serr != ENOENT && !purge_err) purge_err = serr;
+    if (strunc && !purge_err) purge_err = ENOSPC;
+    if (serr != 0) continue;
+    for (unsigned j = 0; j < ns; ++j) {
+     static const char *const leaf[] = {"com.apple.iconservices", "com.apple.iconservices.store"};
+     for (unsigned k = 0; k < 2; ++k) {
+      int ln = snprintf(pbuf, 256, "/private/var/folders/%s/%s/C/%s", buckets[i], subs[j], leaf[k]);
+      if (ln <= 0 || ln >= 256) {
+       if (!purge_err) purge_err = ENAMETOOLONG;
+       continue;
+      }
+      int lerr = opd2515_rm_tree(p, scratch, pbuf, 0, &removed);
+      if (lerr && !purge_err) purge_err = lerr;
+     }
+    }
+   }
   }
  }
- if (copyout("/private/var/ngpu", scratch, strlen("/private/var/ngpu") + 1) == 0) {
-  struct mkdir_args md = {.path = scratch, .mode = 0755};
-  int merr = mkdir(p, &md, &result);
-  if (merr && merr != EEXIST) return merr;
- }
- err = copyout(marker, scratch, strlen(marker) + 1);
+ if (pbuf) kfree_data(pbuf, 256);
+ if (subs) kfree_data(subs, 64 * 64);
+ if (buckets) kfree_data(buckets, 32 * 64);
+
+ err = purge_err;
  if (!err) {
-  struct open_args mk = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, .mode = 0644};
-  err = open(p, &mk, &result);
+  if (copyout("/private/var/ngpu", scratch, strlen("/private/var/ngpu") + 1) == 0) {
+   struct mkdir_args md = {.path = scratch, .mode = 0755};
+   int merr = mkdir(p, &md, &result);
+   if (merr && merr != EEXIST) return merr;
+  }
+  err = copyout(marker, scratch, strlen(marker) + 1);
   if (!err) {
-   struct close_args cl = {.fd = result};
-   err = sys_close(p, &cl, &result);
-  } else if (err == EEXIST) {
-   err = 0;
+   struct open_args mk = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, .mode = 0644};
+   err = open(p, &mk, &result);
+   if (!err) {
+    struct close_args cl = {.fd = result};
+    err = sys_close(p, &cl, &result);
+   } else if (err == EEXIST) {
+    err = 0;
+   }
   }
  }
- printf("opd2515 icon cache reset: %d\n", err);
+ printf("opd2515 icon cache purge: removed=%d rc=%d\n", removed, err);
+ if (&sm8845_usbcon_printf) sm8845_usbcon_printf("[boot] icon cache purge removed=%d rc=%d\r\n", removed, err);
  return err;
 }
 

@@ -19,7 +19,14 @@ src = r'''
 #include <cstdio>
 using thread_call_param_t = void *;
 volatile uint32_t native_legacy_panel_off;
-uint64_t nowMs, gManualOffUntil, opd2515_ui_hid_abs;
+uint64_t nowMs=1, opd2515_ui_hid_abs, opd2515_ui_blank_abs;
+uint64_t gLockFallbackEpoch, gScreenEpoch, gLockFallbackPressAbs, deadlineMs;
+uint32_t gLockFallbackGen, gLockFallbackCall=2, gAsyncWakeCall=3;
+void *pendingTimer;
+constexpr uint32_t NSEC_PER_MSEC=1000000;
+void clock_interval_to_deadline(uint32_t ms,uint32_t,uint64_t *out) { *out=nowMs+ms; }
+void thread_call_cancel(uint32_t) { pendingTimer=nullptr; }
+void thread_call_enter1_delayed(uint32_t,void *param1,uint64_t deadline) { pendingTimer=param1; deadlineMs=deadline; }
 int gLastPct=39, gPendingOff=-1, level=390, gLock=1, gScreenCall=1;
 int inject, action, step, slept, woke, edges;
 bool locked, queued;
@@ -39,22 +46,26 @@ void IOSleep(int);
 void opd2515_buttons_set_screen_off(int,const char *);
 void applyScreenOffState(bool off,const char *reason) { opd2515_buttons_set_screen_off(off,reason); }
 void *gNativeButtonsCtx;
-void report(void *,uint32_t mask) { assert(mask==(edges==0?2u:0u)); ++edges; }
+uint32_t reports[16];
+void report(void *,uint32_t mask) { assert(edges<16); reports[edges++]=mask; }
 auto gNativeButtonsSink=&report;
 #define sm8845_usbcon_printf(...) ((void)0)
 #define publish(...) ((void)0)
 #define gService true
-''' + section(bl, 'bool gFadingOff =', 'constexpr uint32_t kCurve') + r'''
-void brightness(int pct) {
+#define kIOReturnSuccess 0
+''' + section(bl, 'int gSteadyPct =', 'constexpr uint32_t kCurve') + r'''
+int brightness(int pct) {
+    const uint64_t now=nowMs;
     IOLockLock(gLock);
-''' + section(bl, '        bool enterWork = false;', '        return kIOReturnSuccess;') + r'''
+''' + section(bl, '        bool enterWork = false;', '\n    }\n};') + r'''
 }
-''' + section(bl, 'extern "C" void opd2515_backlight_set_screen_off(', 'extern "C" uint32_t opd2515_backlight27_requests') + r'''
+''' + section(bridge, 'bool opd2515_buttons_lock_pending(uint32_t gen) {', 'int opd2515_buttons_is_screen_off(void) {') + section(bl, 'extern "C" void opd2515_backlight_request_lock_fade(', 'extern "C" uint32_t opd2515_backlight27_requests') + section(bridge,'void lockFallbackWork(thread_call_param_t, thread_call_param_t param1) {','void audioSleepDelayWork(') + r'''
 void key(uint32_t mask) {
-    static uint32_t prevMask;
-    static uint64_t pressedAt;
-    static bool longPress, suppressReleaseToggle;
-''' + section(bridge, '        const uint64_t now = mach_absolute_time();\n        if ((mask & 2u)', '        if (mask == 0u) __atomic_store_n') + r'''
+    static uint32_t prevMask,prevSentMask,pwrLogCount;
+    static uint64_t pressedAt,minPowerHoldUntil;
+    constexpr uint64_t minPowerHoldTicks=45;
+    static bool longPress, suppressReleaseToggle, hadChord;
+''' + section(bridge, '        const uint64_t now = mach_absolute_time();\n        if ((mask & 2u)', '        const bool anyHeld') + r'''
 }
 void press() { uint64_t start=nowMs; key(2); assert(nowMs==start); nowMs+=90; key(0); }
 void IOSleep(int ms) {
@@ -69,16 +80,20 @@ void opd2515_buttons_set_screen_off(int off,const char *) {
     if (off && action==3) press();  // After the last fade check, before the panel goes off.
     if (off) ++slept;
     else {++woke; nowMs+=230;}
+    ++gScreenEpoch;
     opd2515_backlight_set_screen_off(off);
 }
 void drain() { while(queued) {queued=false; screenTransitionWork(nullptr,nullptr);} }
 int main() {
+    gSteadyPct=39;
     brightness(0); drain();
     assert(slept==1 && level==0);
     press();
     drain();
     assert(woke==1 && level==390 && edges==2);
-    for (action=1;action<=2;action++) for(inject=1;inject<=24;inject++) {
+    assert(!pendingTimer && reports[0]==2 && reports[1]==0);
+    for (action=1;action<=2;action++) for(inject=1;inject<=20;inject++) {
+        gSteadyPct=39;
         step=edges=slept=woke=0;
         brightness(39); brightness(0); drain();
         if (slept || level!=(action==1?630:390)) {
@@ -96,7 +111,23 @@ int main() {
     action=0; edges=slept=woke=0;
     press(); drain();
     assert(!slept && !woke && edges==2 && level==390);
-    puts("PASS asleep, awake, queued off, commit race and 48 fade interruptions");
+    assert(pendingTimer && deadlineMs==nowMs+650);
+    void *old=pendingTimer;
+    nowMs=deadlineMs;
+    lockFallbackWork(nullptr,old); drain();
+    assert(!slept); // No compositor blank, keep the desktop lit.
+    edges=0; key(2); nowMs+=8; key(0); assert(edges==1);
+    nowMs+=37; key(0); assert(edges==2 && reports[1]==0);
+    opd2515_ui_blank_abs=nowMs;
+    nowMs=deadlineMs;
+    lockFallbackWork(nullptr,old); drain(); assert(!slept);
+    lockFallbackWork(nullptr,pendingTimer); drain(); assert(slept==1);
+    press(); drain(); assert(woke==1 && !pendingTimer);
+    key(6); nowMs+=80; key(0); assert(!pendingTimer);
+    key(2); nowMs+=650; key(0); assert(!pendingTimer);
+    edges=0; key(2); nowMs+=8; key(0); nowMs+=8; key(2); nowMs+=60; key(0);
+    assert(edges==4 && reports[0]==2 && reports[1]==0 && reports[2]==2 && reports[3]==0);
+    puts("PASS asynchronous wake, 40 fade interruptions, 45ms hold, double tap, chord, long press and blank-only fallback");
 }
 '''
 with tempfile.TemporaryDirectory() as tmp:

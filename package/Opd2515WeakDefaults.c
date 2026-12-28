@@ -161,5 +161,10 @@ OPD_FALLBACK uint32_t opd2515_fb_perf_get_mode(void) { return 0; }
 OPD_FALLBACK void opd2515_fb_perf_set_mode(uint32_t mode) {}
 OPD_FALLBACK void opd2515_fb_notify_blank_suppressed(void) {}
 OPD_FALLBACK volatile uint32_t opd2515_ui_swap_mask;
+OPD_FALLBACK int opd2515_sleep_enabled(void) { return 0; }
+OPD_FALLBACK int opd2515_sleep_is_active(void) { return 0; }
+OPD_FALLBACK int opd2515_touch_quiesce_for_sleep(int quiesce) { (void)quiesce; return 0; }
+OPD_FALLBACK int opd2515_touch_wake_set(int on) { (void)on; return 0; }
+OPD_FALLBACK int opd2515_touch_should_wake(void) { return 0; }
 
 #undef OPD_FALLBACK

@@ -18,6 +18,7 @@
 #include <IOKit/IOLocks.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
@@ -47,6 +48,10 @@ void opd2515_touch_set_sleep(int sleep);
 void opd2515_touch_probe(void);
 void native_hid_input_probe(void);
 void opd2515_backlight_set_screen_off(int off);
+void opd2515_backlight_prepare_wake_pct(void);
+void opd2515_backlight_request_lock_fade(uint32_t gen);
+bool opd2515_buttons_lock_pending(uint32_t gen);
+extern volatile uint64_t opd2515_ui_blank_abs;
 int  opd2515_backlight27_is_active(void);
 bool opd2515_backlight27_request_wake(void);
 bool opd2515_dpu_panel_transition(bool sleepIn, uint64_t epoch);
@@ -55,6 +60,8 @@ void opd2515_penchg_set_screen_on(int on);
 void opd2515_flash_set_screen_off(int off);
 void opd2515_camera_set_screen_off(int off);
 void opd2515_dp_set_screen_off(int off);
+void opd2515_audio_sleep_async(int sleeping);
+int  opd2515_gpu_park(int on, uint32_t ms);
 void opd2515_battery_wake_if_slow(void);
 int  opd2515_sleep_screen_later(void);
 int  opd2515_lpm_is_sleeping(void);
@@ -114,8 +121,19 @@ volatile uint32_t gWakeByPower = 0;
 volatile uint32_t gKeySeq = 0;
 volatile uint32_t gKeyDone = 0;
 volatile uint32_t gTouchWakeBusy = 0;
+thread_call_t     gAsyncWakeCall = nullptr;
+thread_call_t     gLockFallbackCall = nullptr;
+thread_call_t     gAudioSleepDelayCall = nullptr;
+volatile uint64_t gLockFallbackEpoch = 0ULL;
+volatile uint32_t gLockFallbackGen = 0u;
+volatile uint64_t gAudioSleepEpoch = 0ULL;
+volatile uint64_t gLockFallbackPressAbs = 0ULL;
 bool              gSleepSeenReleased = false;
 uint32_t          gSleepReadErrs = 0;
+
+void asyncWakeWork(thread_call_param_t, thread_call_param_t);
+void lockFallbackWork(thread_call_param_t, thread_call_param_t);
+void audioSleepDelayWork(thread_call_param_t, thread_call_param_t);
 
 void notifyScreenChanged() {
     if (!gScreenEventLock) return;
@@ -144,6 +162,8 @@ void applyScreenOffState(bool wantOff, const char *reason) {
     const uint64_t epoch = __atomic_add_fetch(&gScreenEpoch, 1ull, __ATOMIC_RELEASE);
     const char *src = reason ? reason : "btn";
     if (wantOff) {
+        __atomic_add_fetch(&gLockFallbackGen, 1u, __ATOMIC_ACQ_REL);
+        if (gLockFallbackCall) (void)thread_call_cancel(gLockFallbackCall);
         __atomic_store_n(&gScreenOffSinceAbs, mach_absolute_time(), __ATOMIC_RELEASE);
         opd2515_backlight_set_screen_off(1);
         opd2515_touch_set_sleep(1);
@@ -153,6 +173,15 @@ void applyScreenOffState(bool wantOff, const char *reason) {
         opd2515_flash_set_screen_off(1);
         opd2515_camera_set_screen_off(1);
         opd2515_dp_set_screen_off(1);
+        // Delay audio/amp sleep by 600 ms so the screen-lock sound (lock.caf) finishes playing crisply.
+        if (gAudioSleepDelayCall) {
+            __atomic_store_n(&gAudioSleepEpoch, epoch, __ATOMIC_RELEASE);
+            uint64_t deadline = 0;
+            clock_interval_to_deadline(600u, NSEC_PER_MSEC, &deadline);
+            (void)thread_call_enter_delayed(gAudioSleepDelayCall, deadline);
+        } else {
+            opd2515_audio_sleep_async(1);
+        }
         notifyScreenChanged();
         sm8845_usbcon_printf("[btn27:%s] SCREEN OFF (epoch=%llu)\r\n", src, static_cast<unsigned long long>(epoch));
     } else {
@@ -160,6 +189,11 @@ void applyScreenOffState(bool wantOff, const char *reason) {
             IOLockUnlock(gScreenLock);
             return;
         }
+        __atomic_add_fetch(&gLockFallbackGen, 1u, __ATOMIC_ACQ_REL);
+        if (gLockFallbackCall) (void)thread_call_cancel(gLockFallbackCall);
+        if (gAudioSleepDelayCall) (void)thread_call_cancel(gAudioSleepDelayCall);
+        opd2515_audio_sleep_async(0);
+        opd2515_backlight_prepare_wake_pct();
         (void)opd2515_dpu_panel_transition(false, epoch);
         opd2515_backlight_set_screen_off(0);
         opd2515_battery_wake_if_slow();
@@ -170,6 +204,26 @@ void applyScreenOffState(bool wantOff, const char *reason) {
         opd2515_dp_set_screen_off(0);
         notifyScreenChanged();
         sm8845_usbcon_printf("[btn27:%s] SCREEN ON (epoch=%llu)\r\n", src, static_cast<unsigned long long>(epoch));
+    }
+    IOLockUnlock(gScreenLock);
+}
+
+void asyncWakeWork(thread_call_param_t, thread_call_param_t) {
+    applyScreenOffState(false, "pwr-wake");
+}
+
+void lockFallbackWork(thread_call_param_t, thread_call_param_t param1) {
+    opd2515_backlight_request_lock_fade(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param1)));
+}
+
+void audioSleepDelayWork(thread_call_param_t, thread_call_param_t) {
+    if (!gScreenLock) return;
+    IOLockLock(gScreenLock);
+    const bool stillOff = (opd2515_buttons_is_screen_off() != 0);
+    const uint64_t curEpoch = __atomic_load_n(&gScreenEpoch, __ATOMIC_ACQUIRE);
+    const uint64_t schedEpoch = __atomic_load_n(&gAudioSleepEpoch, __ATOMIC_ACQUIRE);
+    if (stillOff && curEpoch == schedEpoch) {
+        opd2515_audio_sleep_async(1);
     }
     IOLockUnlock(gScreenLock);
 }
@@ -267,7 +321,7 @@ bool spmiObsRead8(volatile uint8_t *obs, uint32_t apid, uint8_t reg, uint8_t &ou
     const uint64_t base = static_cast<uint64_t>(apid) * kObsStrideV8;
     const uint32_t cmd = (1u << 27) | (static_cast<uint32_t>(reg) << 4); // OP_EXT_READL, 1 byte
     mmioWr32(obs, base + 0x00u, cmd);
-    for (unsigned i = 0; i < 200u; ++i) {
+    for (unsigned i = 0; i < 1000u; ++i) {
         const uint32_t st = mmioRd32(obs, base + 0x08u);
         if (st & 1u) {
             if (st & 0x0eu) return false;
@@ -343,8 +397,14 @@ void spmiButtonPollThread(void *, wait_result_t) {
 
     uint32_t prevRawMask = 0;
     uint32_t prevMask = 0;
+    uint32_t prevSentMask = 0;
+    uint32_t pwrLogCount = 0;
     uint64_t pressedAt = 0;
+    uint64_t minPowerHoldUntil = 0;
+    uint64_t minPowerHoldTicks = 0;
+    nanoseconds_to_absolutetime(45000000ULL, &minPowerHoldTicks);
     bool longPress = false;
+    bool hadChord = false;
     bool suppressReleaseToggle = false;
     for (;;) {
         const uint32_t keySeq = __atomic_load_n(&gKeySeq, __ATOMIC_ACQUIRE);
@@ -369,52 +429,94 @@ void spmiButtonPollThread(void *, wait_result_t) {
         }
         if (__atomic_exchange_n(&gWakeByPower, 0u, __ATOMIC_ACQ_REL) != 0u) {
             suppressReleaseToggle = (mask & 2u) != 0u;
-            applyScreenOffState(false, "wake");
+            if (gAsyncWakeCall) thread_call_enter(gAsyncWakeCall);
+            else applyScreenOffState(false, "wake");
         }
         const uint64_t now = mach_absolute_time();
         if ((mask & 2u) && !(prevMask & 2u)) {
+            // Invalidate any pending lock fallback from a previous Power tap.
+            __atomic_add_fetch(&gLockFallbackGen, 1u, __ATOMIC_ACQ_REL);
+            if (gLockFallbackCall) (void)thread_call_cancel(gLockFallbackCall);
+            // If a second physical press arrives while the 45 ms artificial hold is still
+            // asserted, emit an observable release edge first so SpringBoard sees two taps.
+            if (prevSentMask & 2u) {
+                const uint32_t relMask = prevSentMask & ~2u;
+                __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
+                prevSentMask = relMask;
+                if (void (*sink)(void *, uint32_t) = __atomic_load_n(&gNativeButtonsSink, __ATOMIC_ACQUIRE)) {
+                    sink(gNativeButtonsCtx, relMask);
+                }
+                IOSleep(10u);
+            }
             pressedAt = now;
+            minPowerHoldUntil = now + minPowerHoldTicks;
             longPress = false;
+            hadChord = (mask & 0xcu) != 0u;
             // Keep sampling both edges while the display worker runs SLPOUT and the OLED fade.
             if (opd2515_backlight27_request_wake()) {
                 suppressReleaseToggle = true;
                 sm8845_usbcon_printf("[btn] power-wake queued tick=%llu\r\n", static_cast<unsigned long long>(now));
             } else if (!opd2515_backlight27_is_active() && opd2515_buttons_is_screen_off() != 0) {
                 suppressReleaseToggle = true;
-                applyScreenOffState(false, "pwr-wake");
+                if (gAsyncWakeCall) thread_call_enter(gAsyncWakeCall);
+                else applyScreenOffState(false, "pwr-wake");
             }
         }
         if (prevMask & 2u) {
+            if (mask & 0xcu) hadChord = true;
             uint64_t ns = 0;
             absolutetime_to_nanoseconds(now - pressedAt, &ns);
             if (ns >= 600000000ULL) longPress = true;
             if (!(mask & 2u)) {
+                if (pwrLogCount < 20u) {
+                    ++pwrLogCount;
+                    sm8845_usbcon_printf("[btn27] pwr RELEASE dur=%llums long=%u chord=%u supp=%u off=%d\r\n",
+                                         static_cast<unsigned long long>(ns / 1000000ULL),
+                                         longPress ? 1u : 0u, hadChord ? 1u : 0u,
+                                         suppressReleaseToggle ? 1u : 0u,
+                                         opd2515_buttons_is_screen_off());
+                }
                 if (suppressReleaseToggle) {
                     suppressReleaseToggle = false;
-                } else if (!longPress && !opd2515_backlight27_is_active()) {
-                    // When AppleARMBacklight (Opd2515Backlight27) is active, SpringBoard owns lock/dim
-                    // transitions via setProperties(brightness=0) -> applyScreenOffState(true, "bl").
-                    // Only toggle directly here when running without Backlight27 (backlight=0).
-                    applyScreenOffState(opd2515_buttons_is_screen_off() == 0, "btn");
+                } else if (!longPress && !hadChord) {
+                    if (!opd2515_backlight27_is_active()) {
+                        applyScreenOffState(opd2515_buttons_is_screen_off() == 0, "btn");
+                    } else if (opd2515_buttons_is_screen_off() == 0 && gLockFallbackCall) {
+                        // A blank swap may arrive without a corresponding CoreBrightness request.
+                        const uint32_t gen = __atomic_add_fetch(&gLockFallbackGen, 1u, __ATOMIC_ACQ_REL);
+                        __atomic_store_n(&gLockFallbackEpoch, __atomic_load_n(&gScreenEpoch, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+                        __atomic_store_n(&gLockFallbackPressAbs, pressedAt, __ATOMIC_RELEASE);
+                        uint64_t deadline = 0;
+                        clock_interval_to_deadline(650u, NSEC_PER_MSEC, &deadline);
+                        (void)thread_call_enter1_delayed(gLockFallbackCall,
+                            reinterpret_cast<thread_call_param_t>(static_cast<uintptr_t>(gen)), deadline);
+                    }
                 }
             }
         }
+        if ((prevMask ^ mask) & 2u) {
+            sm8845_usbcon_printf("[btn] power=%u sink=%u off=%d bl=%u tick=%llu\r\n", (mask >> 1) & 1u,
+                __atomic_load_n(&gNativeButtonsSink, __ATOMIC_ACQUIRE) ? 1u : 0u,
+                opd2515_buttons_is_screen_off(), opd2515_backlight27_is_active() ? 1u : 0u,
+                static_cast<unsigned long long>(now));
+        }
+        prevMask = mask;
+        // Guarantee a minimum 45 ms HID Consumer Power pulse so SpringBoard never drops quick taps.
+        uint32_t sentMask = mask;
+        if (now < minPowerHoldUntil) {
+            sentMask |= (1u << 1);
+        }
         // Forward both edges unchanged, including a shutdown hold and volume chords.
-        if (mask != prevMask) {
+        if (sentMask != prevSentMask) {
             __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
-            if ((prevMask ^ mask) & 2u) {
-                sm8845_usbcon_printf("[btn] power=%u sink=%u off=%d bl=%u tick=%llu\r\n", (mask >> 1) & 1u,
-                    __atomic_load_n(&gNativeButtonsSink, __ATOMIC_ACQUIRE) ? 1u : 0u,
-                    opd2515_buttons_is_screen_off(), opd2515_backlight27_is_active() ? 1u : 0u,
-                    static_cast<unsigned long long>(now));
-            }
-            prevMask = mask;
+            prevSentMask = sentMask;
             if (void (*sink)(void *, uint32_t) = __atomic_load_n(&gNativeButtonsSink, __ATOMIC_ACQUIRE)) {
-                sink(gNativeButtonsCtx, mask);
+                sink(gNativeButtonsCtx, sentMask);
             }
         }
-        if (mask == 0u) __atomic_store_n(&gKeyDone, keySeq, __ATOMIC_RELEASE);
-        if (mask == 0u && opd2515_buttons_is_screen_off() != 0 && opd2515_pmic_keys_armed()) {
+        const bool anyHeld = (mask != 0u) || (sentMask != 0u);
+        if (!anyHeld) __atomic_store_n(&gKeyDone, keySeq, __ATOMIC_RELEASE);
+        if (!anyHeld && opd2515_buttons_is_screen_off() != 0 && opd2515_pmic_keys_armed()) {
             uint64_t deadline = 0;
             clock_interval_to_deadline(1000u, NSEC_PER_MSEC, &deadline);
             (void)assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gKeySeq)),
@@ -425,7 +527,7 @@ void spmiButtonPollThread(void *, wait_result_t) {
             }
             (void)thread_block(THREAD_CONTINUE_NULL);
         } else {
-            IOSleep(15);
+            IOSleep((!anyHeld && opd2515_buttons_is_screen_off() != 0) ? 25u : 8u);
         }
     }
 }
@@ -455,6 +557,14 @@ void native_accel_set_sink(void (*sink)(void *, int16_t, int16_t, int16_t, int32
     }
     gNativeAccelCtx = ctx;
     __atomic_store_n(&gNativeAccelSink, sink, __ATOMIC_RELEASE);
+}
+
+// Never blank a live desktop or honor a stale timer from before the latest press.
+bool opd2515_buttons_lock_pending(uint32_t gen) {
+    const uint64_t pressed = __atomic_load_n(&gLockFallbackPressAbs, __ATOMIC_ACQUIRE);
+    return pressed && __atomic_load_n(&opd2515_ui_blank_abs, __ATOMIC_ACQUIRE) >= pressed &&
+           __atomic_load_n(&gScreenEpoch, __ATOMIC_ACQUIRE) == __atomic_load_n(&gLockFallbackEpoch, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&gLockFallbackGen, __ATOMIC_ACQUIRE) == gen;
 }
 
 int opd2515_buttons_is_screen_off(void) {
@@ -622,6 +732,9 @@ void opd2515_input_bridge_start(void) {
     if (__atomic_exchange_n(&gBridgeStarted, 1u, __ATOMIC_ACQ_REL) != 0u) return;
     if (!gScreenLock) gScreenLock = IOLockAlloc();
     if (!gScreenEventLock) gScreenEventLock = IOLockAlloc();
+    if (!gAsyncWakeCall) gAsyncWakeCall = thread_call_allocate(asyncWakeWork, nullptr);
+    if (!gLockFallbackCall) gLockFallbackCall = thread_call_allocate(lockFallbackWork, nullptr);
+    if (!gAudioSleepDelayCall) gAudioSleepDelayCall = thread_call_allocate(audioSleepDelayWork, nullptr);
     unsigned dynvol = 1u;
     (void)PE_parse_boot_argn("opd-dynvol", &dynvol, sizeof(dynvol));
     __atomic_store_n(&gDynamicVol, dynvol ? 1u : 0u, __ATOMIC_RELEASE);

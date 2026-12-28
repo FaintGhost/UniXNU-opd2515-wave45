@@ -99,6 +99,7 @@ int opd2515_buttons_sleep_poll(void);
 int opd2515_buttons_sleep_pending(void);
 void opd2515_buttons_wake_by_power(void);
 int opd2515_sleep_screen_later(void);
+int opd2515_touch_quiesce_for_sleep(int quiesce);
 void sm8845_ufs_coherent_check(void);              // kernel patch 0081
 extern unsigned int opd2515_sleep_ready;           // kernel patch 0050: macOS is refused every sleep until this is 1
 }
@@ -124,11 +125,12 @@ constexpr uint32_t kReasonSource = 1u, kReasonTimer = 2u;   // enum armcpu_wake_
 constexpr IOOptionBits kWakeEventSource = 0x1;              // kIOPMWakeEventSource (IOPMPrivate.h)
 
 volatile int32_t  gStage;        // 0 off, 1 waiting for ArmCpu, 2 ready, negative: the step that failed
+volatile uint32_t gConfigured;   // 1 as soon as platform-sleep=1 is accepted (before ArmCpu registration finishes)
 volatile uint32_t gWillSleep, gPoweredOn;   // notifications seen
 volatile uint32_t gSleeping;     // between will-sleep and has-powered-on
 volatile uint32_t gEntriesBefore;
 volatile int32_t  gPollSays;     // what ended the wait: OpdPmic..., 2 = the key could not be read, kSaysAgain
-constexpr int32_t kSaysAgain = 6;      // nobody: this sleep saves little, the system goes down once more
+constexpr int32_t kSaysAgain = 7;      // nobody: this sleep saves little, the system goes down once more (6 is OpdPmicTouch)
 volatile uint32_t gDown;               // the parts are put to rest: from the system's message to its end
 volatile uint32_t gWaking;             // comeUp() is at work
 volatile uint32_t gScreenWanted;       // the power key, the cover or a charger asked for the screen meanwhile
@@ -147,13 +149,17 @@ int gParkRc = 1;                       // the GPU's switch-off
 volatile int32_t gGpuRc = 1;           // the GPU's vote for memory bandwidth: 0 given back, 1 was gone already
 volatile int32_t gAudioRc, gBtRc;      // 0 = rested
 volatile int32_t gUfsRc[2] = {1, 1};
+volatile uint32_t gDiskLostCount = 0;
 volatile int32_t gUsbRc[2];
 int gPlugRc[2];                        // the pump watched for a charger; it saw one
+volatile int32_t gTouchRc[2] = {1, 1}; // 1 gesture armed, 0 quiesced only, <0 quiesce timeout
+volatile int32_t gTouchWakeRc[2] = {0, 0};
 int gPcieRc = 1;
 volatile uint32_t gUfsLink;
 volatile uint32_t gUfsGroups = kUfsParkAll & ~kUfsParkPhyAux;   // slp ufs: what is stopped in the storage controller
 uint32_t gDispOff = 1u, gGpuPark = 1u, gUsbRest = 1u;           // slp disp, slp gpu, slp usb
 uint32_t gCoverWake = 0u;              // slp cover, boot-arg opd-sleep-cover=1: off until somebody has tried it with a real cover
+uint32_t gTouchWake = 1u;              // boot-arg opd-sleep-touch=0 disables PDC 182 touch wake
 
 // ---- How deep the boot core waits ----
 constexpr uint32_t kStates[4] = {0u, 0x00000004u, 0x01000054u, 0x0200b354u};   // idle-states of the live device tree
@@ -367,9 +373,9 @@ void prepare(void) {
         while (nowTicks() - t0 < 1920u) {}   // 100 us
     }
     gOsiOurs = gOsiRc == 0;
-    // Never under a storage controller that still works: with the main rail gone it lost its link, and the disk with it.
-    if (gOsiOurs && gDepthNow == 3u && rest && gUfsRc[0] == 0) gVotesRc = opd2515_rpmh_sleep_votes_write();
-    if (gDepthNow == 3u && (gVotesRc <= 0 || gParkRc < 0 || gDispRc[0] < 0)) gCut = opd2515_sleep::kPartRefused;
+    // Never under a storage controller or touch DMA that still works: refuse deep rail drop on quiesce timeout.
+    if (gOsiOurs && gDepthNow == 3u && rest && gUfsRc[0] == 0 && gTouchRc[0] >= 0) gVotesRc = opd2515_rpmh_sleep_votes_write();
+    if (gDepthNow == 3u && (gVotesRc <= 0 || gParkRc < 0 || gDispRc[0] < 0 || gTouchRc[0] < 0)) gCut = opd2515_sleep::kPartRefused;
 }
 // The next wake for the power controller: the virtual timer's own deadline, or "not planned" while the timer is off.
 void tellNextWake(void) {
@@ -396,14 +402,19 @@ void restore(void) {
     gUfsRc[1] = opd2515_ufs_unpark();
     const uint64_t t0 = nowTicks();
     do { gUfsLink = opd2515_ufs_link(); } while (diskLost() && gUfsRc[1] >= 0 && nowTicks() - t0 < 19200u * 50u);   // 50 ms
-    if (diskLost()) (void)psci(kPsciReset, 0u);   // without a disk nothing can be written any more: the restart macOS would end in anyway
+    if (diskLost()) {
+        __atomic_fetch_add(&gDiskLostCount, 1u, __ATOMIC_RELAXED);
+        (void)psci(kPsciReset, 0u);   // without a disk nothing can be written any more: the restart macOS would end in anyway
+    }
     readModes(gModeAfter);
     guardPing();   // it stays on until the drivers are up again
 }
-const uint32_t kWakeLines[] = {OPD_PMIC_INTID, OPD_COVER_INTID, OPD_PLUG_INTID};
+const uint32_t kWakeLines[] = {OPD_PMIC_INTID, OPD_COVER_INTID, OPD_PLUG_INTID, OPD_TOUCH_INTID};
 int shouldWake(uint32_t intid) {
-    const int says = intid == OPD_PMIC_INTID ? opd2515_pmic_irq_should_wake() : intid == OPD_COVER_INTID ? opd2515_cover_should_wake() :
-                     intid == OPD_PLUG_INTID ? opd2515_plug_should_wake() : 0;
+    const int says = intid == OPD_PMIC_INTID ? opd2515_pmic_irq_should_wake() :
+                     intid == OPD_COVER_INTID ? opd2515_cover_should_wake() :
+                     intid == OPD_PLUG_INTID ? opd2515_plug_should_wake() :
+                     intid == OPD_TOUCH_INTID ? opd2515_touch_should_wake() : 0;
     if (says != 0) gPollSays = says;
     return says;
 }
@@ -416,7 +427,7 @@ int poll(void) {
     if (says != 0) gPollSays = says;
     return says;
 }
-const armcpu_sleep_board gBoard = {prepare, shouldWake, restore, kWakeLines, 3u, guardPing, guard::kPingS};
+const armcpu_sleep_board gBoard = {prepare, shouldWake, restore, kWakeLines, 4u, guardPing, guard::kPingS};
 
 uint64_t counterMs(uint64_t ticks) {   // counter ticks (CNTFRQ), not the Mach timebase
     uint64_t hz = 0;
@@ -431,12 +442,15 @@ const char *wokeBy(uint32_t reason) {
     case OpdPmicAlarm: return "clock alarm";
     case OpdPmicCover: return "cover";
     case OpdPmicPlug: return "charger";
+    case OpdPmicTouch: return "touch";
     case kSaysAgain: return "itself, to try again";
     default: return "key read errors";
     }
 }
 bool wokeByPerson(void) { return armcpu_sleep_stats.last_reason == kReasonSource && gPollSays != OpdPmicAlarm && gPollSays != kSaysAgain; }
-const char *personName(void) { return gPollSays == OpdPmicPlug ? "opd2515 charger" : "opd2515 power key"; }
+const char *personName(void) {
+    return gPollSays == OpdPmicPlug ? "opd2515 charger" : gPollSays == OpdPmicTouch ? "opd2515 touch" : "opd2515 power key";
+}
 
 // ---- The votes of a deep sleep ----
 // Everything the main processor asks of the buses is given back while it sleeps, and asked for again by the power controller itself as it
@@ -500,6 +514,9 @@ void goDown(void) {
     __atomic_store_n(&gScreenWanted, 0u, __ATOMIC_SEQ_CST);
     if (__atomic_exchange_n(&gDown, 1u, __ATOMIC_SEQ_CST) != 0u) return;
     __atomic_fetch_add(&gWillSleep, 1u, __ATOMIC_RELAXED);
+    // Quiesce Goodix GT9966 QUP1 SE4 SPI/DMA and optionally arm SingleTap gesture mode before rail drop.
+    gTouchRc[0] = opd2515_touch_quiesce_for_sleep(1);
+    gTouchWakeRc[0] = (gTouchWake && gTouchRc[0] == 1) ? opd2515_touch_wake_set(1) : 0;
     gCut = 0u;
     gDepthNow = gDepth;
     gEntriesBefore = armcpu_sleep_stats.entries;
@@ -526,6 +543,8 @@ void goDown(void) {
     gAudioRc = opd2515_audio_sleep(1);
     gBtRc = opd2515_bt_sleep(1);
     IOLog("opd2515 sleep: going to sleep, for %u s at most%s\n", after, charger ? " (charger)" : "");
+    sm8845_usbcon_printf("[slp] goDown depth=%u disp=%d touch=%d/%d audio=%d bt=%d max=%us chg=%u guard=%u ufs=0x%x\r\n",
+                         gDepthNow, gDispRc[0], gTouchRc[0], gTouchWakeRc[0], gAudioRc, gBtRc, after, gCharging, gGuard, gUfsGroups);
     gParkRc = gGpuPark && gDepthNow == 3u ? opd2515_gpu_park(1, 600u) : 1;
     if (gDepthNow == 3u) (void)opd2515_rpmh_sleep_votes_wake_as_before();   // after everybody above has changed its votes
     gUsbRc[0] = gUsbRest ? opd2515_usb_console_sleep(1) : 1;
@@ -552,6 +571,7 @@ void displayLost(void *, wait_result_t) {
         return;
     }
     IOLog("opd2515 sleep: the display did not come back, restarting\n");
+    sm8845_usbcon_printf("[slp] displayLost: dispBack=%d, restarting\r\n", gDispRc[1]);
     static char why[] = "display lost after a sleep";
     (void)reboot_kernel(0, why);
     thread_terminate(current_thread());
@@ -576,6 +596,7 @@ void comeUp(const char *how) {
     __atomic_store_n(&gSleeping, 0u, __ATOMIC_RELEASE);
     __atomic_fetch_add(&gPoweredOn, 1u, __ATOMIC_RELAXED);
     gPlugRc[1] = opd2515_plug_wake_set(0);
+    gTouchWakeRc[1] = opd2515_touch_wake_set(0);
     (void)opd2515_cover_set(0);
     const bool ours = gLongestOurs != 0u;
     if (ours) { gLongestOurs = 0u; (void)armcpu_sleep_wake_after(1, gLongestWas); }
@@ -606,6 +627,7 @@ void comeUp(const char *how) {
     (void)opd2515_bt_sleep(0);
     (void)opd2515_audio_sleep(0);
     opd2515_wifi_net_sleep(0);
+    gTouchRc[1] = opd2515_touch_quiesce_for_sleep(0);
     IOLog("opd2515 sleep: woke by %s after %llu ms (slept=%d, %s)\n", wokeBy(reason), counterMs(armcpu_sleep_stats.asleep_ticks), slept, how);
     sm8845_usbcon_printf("\r\n[slp] woke by %s after %llu ms (slept=%d, %s, charger watched %d seen %d)\r\n", wokeBy(reason),
                          counterMs(armcpu_sleep_stats.asleep_ticks), slept, how, gPlugRc[0], gPlugRc[1]);
@@ -869,15 +891,20 @@ extern "C" void opd2515_sleep_init(void) {
         return;
     }
     gStage = 1;
+    __atomic_store_n(&gConfigured, 1u, __ATOMIC_RELEASE);
     gStatsVa = mapWindow(kStatsPhys);
     gVxVa = mapWindow(kVxPhys);
     gWdtVa = mapWindow(kWdtPhys, 0);
     if (PE_parse_boot_argn("opd-sleep-gpu", &v, sizeof(v))) gGpuPark = v & 1u;
     if (PE_parse_boot_argn("opd-sleep-disp", &v, sizeof(v))) gDispOff = v & 1u;
     if (PE_parse_boot_argn("opd-sleep-cover", &v, sizeof(v))) gCoverWake = v & 1u;
+    if (PE_parse_boot_argn("opd-sleep-touch", &v, sizeof(v))) gTouchWake = v & 1u;
     if (PE_parse_boot_argn("opd-sleep-longest", &v, sizeof(v))) gLongestS = v;
     if (PE_parse_boot_argn("opd-sleep-depth", &v, sizeof(v)) && v <= kDepthMax) gDepth = v;
+    if (PE_parse_boot_argn("opd-sleep-guard", &v, sizeof(v)) && v <= 2u) gGuard = v;
+    if (PE_parse_boot_argn("opd-sleep-ufs", &v, sizeof(v))) gUfsGroups = v & kUfsParkAll;
     if (opd2515_ufs_park_init() != 0) gUfsGroups = 0u;
+    else if (!PE_parse_boot_argn("opd-sleep-ufs", &v, sizeof(v))) gUfsGroups = kUfsParkAll & ~kUfsParkPhyAux;
     opd2515_ufs_park_before_wake(sm8845_ufs_coherent_check);
     gDumpOff = guard::dumpOff(scm);
     if (!gDumpOff) IOLog("opd2515 sleep: the memory dump could not be switched off, no watchdog during a sleep\n");
@@ -898,6 +925,15 @@ static uint64_t sinceAnnouncedMs(void) {
 
 // From the way down until the parts are back the hypervisor's watchdog belongs to the sleep's guard (Opd2515Dog.cpp asks).
 extern "C" int opd2515_sleep_has_watchdog(void) { return gGuardArmed != 0u ? 1 : 0; }
+
+extern "C" int opd2515_sleep_is_active(void) {
+    return (__atomic_load_n(&gDown, __ATOMIC_ACQUIRE) != 0u ||
+            __atomic_load_n(&gSleeping, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
+}
+
+extern "C" int opd2515_sleep_enabled(void) {
+    return (__atomic_load_n(&gConfigured, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
+}
 
 // macOS is going to sleep: nothing but a person may tell it now that somebody is there.
 extern "C" int opd2515_sleep_on_its_way(void) { return opd2515_sleep::onItsWay(sinceAnnouncedMs()) ? 1 : 0; }
@@ -943,9 +979,9 @@ extern "C" void opd2515_sleep_format_status(char *buf, size_t cap) {
         gStage == 2 ? armcpu_sleep_wake_after(0, 0u) : 0u);
     if (n < 0 || static_cast<size_t>(n) >= cap) return;
     snprintf(buf + n, cap - static_cast<size_t>(n),
-        "depth=%u deep=%u refused=%u err=%d osi=%d votes=%d rest=%ums/0x%x gpu=%d/%d ufs=%d/%d disp=%d/%d audio=%d bt=%d pcie=%d guard=%u/%d "
+        "depth=%u deep=%u refused=%u err=%d osi=%d votes=%d rest=%ums/0x%x gpu=%d/%d ufs=%d/%d(lost=%u) disp=%d/%d touch=%d/%d tw=%d/%d audio=%d bt=%d pcie=%d guard=%u/%d "
         "caps=0x%x cut=%u/%u aosd=+%u cxsd=+%u ddr=+%u ibat=%d,%d,%d/100x%u",
-        gDepth, gDeepWaits, gDeepRefused, gDeepLastErr, gOsiRc, gVotesRc, gRestMs, gRestAwake, gGpuRc, gParkRc, gUfsRc[0], gUfsRc[1], gDispRc[0],
-        gDispRc[1], gAudioRc, gBtRc, gPcieRc, gGuard, gGuardRc, gCaps, gCut, gCutRow, gModeAfter[0].count - gModeBefore[0].count, gModeAfter[1].count - gModeBefore[1].count,
+        gDepth, gDeepWaits, gDeepRefused, gDeepLastErr, gOsiRc, gVotesRc, gRestMs, gRestAwake, gGpuRc, gParkRc, gUfsRc[0], gUfsRc[1], gDiskLostCount, gDispRc[0],
+        gDispRc[1], gTouchRc[0], gTouchRc[1], gTouchWakeRc[0], gTouchWakeRc[1], gAudioRc, gBtRc, gPcieRc, gGuard, gGuardRc, gCaps, gCut, gCutRow, gModeAfter[0].count - gModeBefore[0].count, gModeAfter[1].count - gModeBefore[1].count,
         gModeAfter[2].count - gModeBefore[2].count, drainAverage(0), drainAverage(1), drainAverage(2), gDrain.n);
 }

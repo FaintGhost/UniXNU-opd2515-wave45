@@ -82,13 +82,23 @@ volatile uint64_t opd2515_touch_capture_abs = 0;
 volatile uint32_t opd2515_touch_max_x = 1680;
 volatile uint32_t opd2515_touch_max_y = 2520;
 static volatile uint32_t gTouchSleeping = 0;
+static volatile uint32_t gTouchDeepSleep = 0;
+static volatile uint32_t gSpiActive = 0u;
+static volatile uint32_t gTouchInGestureMode = 0u;
+static volatile uint32_t gTouchNeedGestureExitReset = 0u;
+static volatile uint32_t gTouchDeepWakeEnabled = 1u;
 void opd2515_touch_set_sleep(int sleep) {
     __atomic_store_n(&gTouchSleeping, sleep ? 1u : 0u, __ATOMIC_RELEASE);
 }
 void opd2515_buttons_wake_by_touch(void);
 uint64_t opd2515_buttons_screen_off_ms(void);
 int opd2515_lpm_is_sleeping(void);
+int opd2515_sleep_is_active(void);
+int opd2515_sleep_enabled(void);
 static uint32_t gTouchWakeEnabled = 1u;
+static volatile uint32_t gWakePolls = 0u;
+static volatile uint32_t gWakeTriggers = 0u;
+static volatile int32_t  gWakeMaxPeak = 0;
 static void (*volatile gTouchHidSink)(void *) = nullptr;
 static void *volatile gTouchHidCtx = nullptr;
 void opd2515_touch_set_sink(void (*sink)(void *), void *ctx) {
@@ -699,8 +709,11 @@ struct GoodixSession {
     opd2515_touch::HbpFrameOutput hbpOut = {};
     int32_t  recBuf[kMaxTaxels] = {};
     int32_t  sleepBase[kMaxTaxels] = {};
+    int32_t  sleepPrevMat[kMaxTaxels] = {};
     bool     sleepBaseReady = false;
+    bool     sleepHavePrev = false;
     uint32_t sleepBaseCount = 0;
+    uint32_t sleepQuietCount = 0;
     uint32_t sleepWakeStreak = 0;
     uint32_t sleepLastTag = ~0u;
 };
@@ -1048,6 +1061,9 @@ static int opd2515TouchUsbconCmd(const char *line) {
             gSwapXY, gFlipX, gFlipY, gCsumStrict, gSpiActiveKhz, gSpiTargetMaxHz / 1000u,
             gRawLog, gLogBudget, gHidEnable, native_legacy_retirement_calls,
             modeName(opd2515_touch_hid_get_mode()));
+        sm8845_usbcon_printf(
+            "[touch] wake: en=%u polls=%u trig=%u maxPeak=%d\r\n",
+            gTouchWakeEnabled, gWakePolls, gWakeTriggers, gWakeMaxPeak);
         opd2515_touch_hid_print_status();
         return 1;
     }
@@ -1660,7 +1676,22 @@ static void dumpPenFrameHex(const uint8_t *fbuf, size_t readLen) {
     }
 }
 
-bool goodixSpiRead(GoodixSession &s, uint32_t addr, void *out, size_t len, unsigned dummyLen) {
+static int touchSpiTransfer(GoodixSession &s, const uint8_t *tx, uint8_t *rx, size_t len, bool allowQuiesced = false) {
+    if (allowQuiesced) {
+        return geni_spi_transfer(&s.spi, tx, rx, len, 0);
+    }
+    if (__atomic_load_n(&gTouchDeepSleep, __ATOMIC_SEQ_CST) != 0u) return -16;
+    __atomic_fetch_add(&gSpiActive, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gTouchDeepSleep, __ATOMIC_SEQ_CST) != 0u) {
+        __atomic_fetch_sub(&gSpiActive, 1u, __ATOMIC_SEQ_CST);
+        return -16;
+    }
+    const int rc = geni_spi_transfer(&s.spi, tx, rx, len, 0);
+    __atomic_fetch_sub(&gSpiActive, 1u, __ATOMIC_SEQ_CST);
+    return rc;
+}
+
+bool goodixSpiRead(GoodixSession &s, uint32_t addr, void *out, size_t len, unsigned dummyLen, bool allowQuiesced = false) {
     size_t prefix = 1u + 4u + dummyLen;
     if (prefix + len > 1024u) return false;
     uint8_t tx[1024];
@@ -1672,17 +1703,19 @@ bool goodixSpiRead(GoodixSession &s, uint32_t addr, void *out, size_t len, unsig
     tx[3] = static_cast<uint8_t>(addr >> 8);
     tx[4] = static_cast<uint8_t>(addr);
     for (unsigned i = 0; i < dummyLen; ++i) tx[5 + i] = 0xFF;
-    int rc = geni_spi_transfer(&s.spi, tx, rx, prefix + len, 0);
+    int rc = touchSpiTransfer(s, tx, rx, prefix + len, allowQuiesced);
     if (rc != 0) {
-        IOLog("OPD2515-TOUCH: SPI read 0x%x len=%u failed rc=%d (dma_tx=0x%x dma_rx=0x%x irq=0x%x)\n",
-              addr, static_cast<unsigned>(len), rc, s.spi.snap_dma_tx, s.spi.snap_dma_rx, s.spi.snap_irq);
+        if (rc != -16) {
+            IOLog("OPD2515-TOUCH: SPI read 0x%x len=%u failed rc=%d (dma_tx=0x%x dma_rx=0x%x irq=0x%x)\n",
+                  addr, static_cast<unsigned>(len), rc, s.spi.snap_dma_tx, s.spi.snap_dma_rx, s.spi.snap_irq);
+        }
         return false;
     }
     memcpy(out, rx + prefix, len);
     return true;
 }
 
-bool goodixSpiWrite(GoodixSession &s, uint32_t addr, const void *data, size_t len) {
+bool goodixSpiWrite(GoodixSession &s, uint32_t addr, const void *data, size_t len, bool allowQuiesced = false) {
     size_t prefix = 1u + 4u;
     if (prefix + len > 256u) return false;
     uint8_t tx[256];
@@ -1692,16 +1725,18 @@ bool goodixSpiWrite(GoodixSession &s, uint32_t addr, const void *data, size_t le
     tx[3] = static_cast<uint8_t>(addr >> 8);
     tx[4] = static_cast<uint8_t>(addr);
     memcpy(tx + prefix, data, len);
-    int rc = geni_spi_transfer(&s.spi, tx, nullptr, prefix + len, 0);
+    int rc = touchSpiTransfer(s, tx, nullptr, prefix + len, allowQuiesced);
     if (rc != 0) {
-        IOLog("OPD2515-TOUCH: SPI write 0x%x len=%u failed rc=%d\n", addr, static_cast<unsigned>(len), rc);
+        if (rc != -16) {
+            IOLog("OPD2515-TOUCH: SPI write 0x%x len=%u failed rc=%d\n", addr, static_cast<unsigned>(len), rc);
+        }
         return false;
     }
     return true;
 }
 
 __attribute__((noinline))
-static bool sendGoodixCmdSync(GoodixSession &s, const uint8_t *bytes, uint32_t n, uint8_t *ackOut) {
+static bool sendGoodixCmdSync(GoodixSession &s, const uint8_t *bytes, uint32_t n, uint8_t *ackOut, bool allowQuiesced = false) {
     if (!bytes || n == 0u || n > 16u || !s.cmdAddr) return false;
     uint8_t pkt[24] = {};
     const uint32_t dataLen = n - 1u;
@@ -1713,17 +1748,53 @@ static bool sendGoodixCmdSync(GoodixSession &s, const uint8_t *bytes, uint32_t n
     for (uint32_t i = 2u; i < cmdLen; ++i) sum += pkt[i];
     pkt[cmdLen]     = static_cast<uint8_t>(sum & 0xffu);
     pkt[cmdLen + 1] = static_cast<uint8_t>((sum >> 8) & 0xffu);
-    if (!goodixSpiWrite(s, s.cmdAddr, pkt, static_cast<size_t>(cmdLen) + 2u)) return false;
+    if (!goodixSpiWrite(s, s.cmdAddr, pkt, static_cast<size_t>(cmdLen) + 2u, allowQuiesced)) return false;
     uint8_t ack[8] = {};
     for (unsigned tries = 0u; tries < 25u; ++tries) {
         IOSleep(4);
-        if (goodixSpiRead(s, s.cmdAddr, ack, 8u, s.dummyLen) && ack[1] == 0x80u) {
+        if (goodixSpiRead(s, s.cmdAddr, ack, 8u, s.dummyLen, allowQuiesced) && ack[1] == 0x80u) {
             if (ackOut) memcpy(ackOut, ack, 8u);
             return true;
         }
     }
     if (ackOut) memcpy(ackOut, ack, 8u);
     return false;
+}
+
+static void upgradeSpiToStockRate(GoodixSession *s, uint32_t fwAddr, const GoodixFwVersion &refFw, uint32_t maxSpeedHz);
+
+static bool resetGoodixChipAndRestore(GoodixSession *s, uint8_t rbufOut[4] = nullptr) {
+    s->tlmmRst.wr32(0x04, 0u);
+    IOSleep(10);
+    s->tlmmRst.wr32(0x04, 2u);
+    IOSleep(5);
+    uint8_t wbuf[4] = { 0xAA, 0xAA, 0xAA, 0xAA }, rbuf[4] = {};
+    bool confirmed = false;
+    for (unsigned tries = 0; tries < 5; ++tries) {
+        goodixSpiWrite(*s, kGoodixBootOptAddr, wbuf, 4);
+        IOSleep(1);
+        if (goodixSpiRead(*s, kGoodixBootOptAddr, rbuf, 4, 3) && memcmp(wbuf, rbuf, 4) == 0) {
+            confirmed = true;
+            break;
+        }
+        IOSleep(2);
+    }
+    IOSleep(120);
+    if (rbufOut) memcpy(rbufOut, rbuf, 4u);
+    if (s->matchedFwAddr != 0u) {
+        upgradeSpiToStockRate(s, s->matchedFwAddr, s->refFw, __atomic_load_n(&gSpiTargetMaxHz, __ATOMIC_ACQUIRE));
+    }
+    s->baseReady = false;
+    s->baseCount = 0;
+    s->downStreak = 0;
+    s->sleepBaseReady = false;
+    s->sleepHavePrev = false;
+    s->sleepBaseCount = 0u;
+    s->sleepQuietCount = 0u;
+    s->sleepWakeStreak = 0u;
+    memset(s->baseFp, 0, sizeof(s->baseFp));
+    opd2515_touch::resetHbpTracks(s->hbp);
+    return confirmed;
 }
 
 bool goodixChecksumValid(const uint8_t *buf, size_t len);
@@ -2213,17 +2284,40 @@ void touchBringupThread(void *, wait_result_t) {
     (void)PE_parse_boot_argn("touch-wake", &tw, sizeof(tw));
     gTouchWakeEnabled = tw ? 1u : 0u;
     for (;;) {
+        if (__atomic_load_n(&gTouchDeepSleep, __ATOMIC_ACQUIRE) != 0u) {
+            IOSleep(200u);
+            continue;
+        }
+        if (__atomic_exchange_n(&gTouchNeedGestureExitReset, 0u, __ATOMIC_ACQ_REL) != 0u) {
+            uint8_t rbuf[4] = {};
+            const bool ok = resetGoodixChipAndRestore(s, rbuf);
+            __atomic_store_n(&gTouchInGestureMode, 0u, __ATOMIC_RELEASE);
+            sm8845_usbcon_printf("[touch] exited gesture mode via reset confirm=%u rx=%02x%02x%02x%02x\r\n",
+                                 ok ? 1u : 0u, rbuf[0], rbuf[1], rbuf[2], rbuf[3]);
+        }
         if (__atomic_load_n(&gTouchSleeping, __ATOMIC_ACQUIRE) != 0u) {
-            if (!gTouchWakeEnabled || opd2515_lpm_is_sleeping() != 0 ||
-                opd2515_buttons_screen_off_ms() < 500ULL || !s->baseReady) {
+            const uint64_t offMs = opd2515_buttons_screen_off_ms();
+            // Stop ALL QUP1 SE4 SPI/DMA during hardware deep sleep (AOSD/CXSD) and after the
+            // 30 s tap-to-wake grace window when platform-sleep=1 is active so CX/XO rails can drop.
+            const bool deepBlocked = (__atomic_load_n(&gTouchDeepSleep, __ATOMIC_ACQUIRE) != 0u) ||
+                                     (opd2515_sleep_is_active() != 0) ||
+                                     (opd2515_lpm_is_sleeping() != 0) ||
+                                     (opd2515_sleep_enabled() != 0 && offMs >= 30000ULL);
+            if (!gTouchWakeEnabled || deepBlocked || offMs < 500ULL || !s->baseReady) {
                 s->sleepBaseReady = false;
+                s->sleepHavePrev = false;
                 s->sleepBaseCount = 0;
+                s->sleepQuietCount = 0;
                 s->sleepWakeStreak = 0;
                 s->sleepLastTag = s->lastFrameTag;
-                IOSleep(80);
+                IOSleep(deepBlocked ? 200u : 60u);
                 continue;
             }
-            IOSleep(35);
+            // Fast 18 ms tap polling for first 60s of screen-off, then 40 ms to save standby power.
+            IOSleep(offMs < 60000ULL ? 18u : 40u);
+            if (__atomic_load_n(&gTouchDeepSleep, __ATOMIC_ACQUIRE) != 0u || opd2515_sleep_is_active() != 0) {
+                continue;
+            }
             uint8_t whdr[16] = {};
             if (!goodixSpiRead(*s, s->frameDataAddr, whdr, sizeof(whdr), s->dummyLen)) continue;
             if (whdr[0] != 0x80u) continue;
@@ -2239,8 +2333,11 @@ void touchBringupThread(void *, wait_result_t) {
             s->frameTx[3] = static_cast<uint8_t>(s->frameDataAddr >> 8);
             s->frameTx[4] = static_cast<uint8_t>(s->frameDataAddr);
             for (unsigned i = 0; i < s->dummyLen; ++i) s->frameTx[5 + i] = 0xFF;
+            if (__atomic_load_n(&gTouchDeepSleep, __ATOMIC_ACQUIRE) != 0u || opd2515_sleep_is_active() != 0) {
+                continue;
+            }
             __atomic_store_n(&gInFrameDma, 1u, __ATOMIC_RELEASE);
-            const int wrc = geni_spi_transfer(&s->spi, s->frameTx, s->frameRx, wtotal, 0);
+            const int wrc = touchSpiTransfer(*s, s->frameTx, s->frameRx, wtotal, false);
             __atomic_store_n(&gInFrameDma, 0u, __ATOMIC_RELEASE);
             if (wrc != 0) continue;
             const uint8_t *wf = s->frameRx + wprefix;
@@ -2250,39 +2347,86 @@ void touchBringupThread(void *, wait_result_t) {
             const uint8_t *wmat = wf + GoodixSession::kFrameHdrLen;
             constexpr uint32_t kWN = GoodixSession::kMaxTaxels;
             if (!s->sleepBaseReady) {
+                if (!s->sleepHavePrev) {
+                    for (uint32_t i = 0; i < kWN; ++i) s->sleepPrevMat[i] = static_cast<int32_t>(le16(wmat + i * 2u));
+                    s->sleepHavePrev = true;
+                    continue;
+                }
+                int32_t frameDiff = 0;
+                int32_t awakeDiff = 0;
+                for (uint32_t i = 0; i < kWN; ++i) {
+                    const int32_t val = static_cast<int32_t>(le16(wmat + i * 2u));
+                    int32_t dd = val - s->sleepPrevMat[i];
+                    if (dd < 0) dd = -dd;
+                    if (dd > frameDiff) frameDiff = dd;
+                    int32_t ad = val - (s->baseFp[i] >> 4);
+                    if (ad < 0) ad = -ad;
+                    if (ad > awakeDiff) awakeDiff = ad;
+                    s->sleepPrevMat[i] = val;
+                }
+                if (frameDiff >= 80 || awakeDiff >= 100) {
+                    // Reject frames with motion OR persistent contact vs untouched awake baseline
+                    // so a stationary finger can never poison sleepBase.
+                    s->sleepBaseCount = 0u;
+                    continue;
+                }
                 if (s->sleepBaseCount == 0u) memset(s->sleepBase, 0, sizeof(s->sleepBase));
                 for (uint32_t i = 0; i < kWN; ++i) {
-                    s->sleepBase[i] += static_cast<int32_t>(le16(wmat + i * 2u));
+                    s->sleepBase[i] += s->sleepPrevMat[i];
                 }
                 if (++s->sleepBaseCount >= 3u) {
                     for (uint32_t i = 0; i < kWN; ++i) s->sleepBase[i] /= 3;
                     s->sleepBaseReady = true;
+                    s->sleepQuietCount = 0u;
                 }
                 continue;
             }
+            __atomic_fetch_add(&gWakePolls, 1u, __ATOMIC_RELAXED);
             int32_t peak = 0;
             for (uint32_t i = 0; i < kWN; ++i) {
-                int32_t d = static_cast<int32_t>(le16(wmat + i * 2u)) - s->sleepBase[i];
+                const int32_t val = static_cast<int32_t>(le16(wmat + i * 2u));
+                int32_t d = val - s->sleepBase[i];
                 if (d < 0) d = -d;
                 if (d > peak) peak = d;
             }
-            const int32_t wakeThresh = (gThresh * 2 > 180) ? (gThresh * 2) : 180;
+            if (peak > gWakeMaxPeak && peak < 6000) gWakeMaxPeak = peak;
+            // Real finger peaks are ~255 (gThresh=120): wake on 1 strong frame (>=160) OR 2 frames (>=120).
+            const int32_t wakeThresh = (gThresh > 100) ? gThresh : 100;
+            const int32_t strongThresh = wakeThresh + 40;
             if (peak >= wakeThresh && peak < 6000) {
-                if (++s->sleepWakeStreak >= 2u) {
-                    sm8845_usbcon_printf("[touch] tap-to-wake triggered (peak=%d thr=%d)\r\n", peak, wakeThresh);
+                s->sleepQuietCount = 0u;
+                if (peak >= strongThresh || ++s->sleepWakeStreak >= 2u) {
+                    __atomic_fetch_add(&gWakeTriggers, 1u, __ATOMIC_RELAXED);
+                    sm8845_usbcon_printf("[touch] tap-to-wake triggered (peak=%d thr=%d strong=%d)\r\n",
+                                         peak, wakeThresh, strongThresh);
                     s->sleepBaseReady = false;
-                    s->sleepBaseCount = 0;
-                    s->sleepWakeStreak = 0;
+                    s->sleepHavePrev = false;
+                    s->sleepBaseCount = 0u;
+                    s->sleepQuietCount = 0u;
+                    s->sleepWakeStreak = 0u;
                     opd2515_buttons_wake_by_touch();
                     IOSleep(250);
                 }
             } else {
-                s->sleepWakeStreak = 0;
+                s->sleepWakeStreak = 0u;
+                if (peak < 45) {
+                    if (++s->sleepQuietCount >= 16u) {
+                        s->sleepQuietCount = 0u;
+                        for (uint32_t i = 0; i < kWN; ++i) {
+                            const int32_t val = static_cast<int32_t>(le16(wmat + i * 2u));
+                            s->sleepBase[i] += (val - s->sleepBase[i]) / 8;
+                        }
+                    }
+                } else {
+                    s->sleepQuietCount = 0u;
+                }
             }
             continue;
         }
         s->sleepBaseReady = false;
+        s->sleepHavePrev = false;
         s->sleepBaseCount = 0;
+        s->sleepQuietCount = 0;
         s->sleepWakeStreak = 0;
         gLastIrqIo = s->tlmmIrq.rd32(0x04);
         gLastRstIo = s->tlmmRst.rd32(0x04);
@@ -2355,22 +2499,8 @@ void touchBringupThread(void *, wait_result_t) {
                     pkt[0], pkt[1], pkt[2], pkt[3], pkt[4], pkt[5],
                     ack[0], ack[1], ack[2], ack[3], ack[4], ack[5], ack[6], ack[7]);
             } else if (act == kActReset) {
-                s->tlmmRst.wr32(0x04, 0u);
-                IOSleep(10);
-                s->tlmmRst.wr32(0x04, 2u);
-                IOSleep(5);
-                uint8_t wbuf[4] = { 0xAA, 0xAA, 0xAA, 0xAA }, rbuf[4] = {};
-                bool confirmed = false;
-                for (unsigned tries = 0; tries < 5; ++tries) {
-                    goodixSpiWrite(*s, kGoodixBootOptAddr, wbuf, 4);
-                    IOSleep(1);
-                    if (goodixSpiRead(*s, kGoodixBootOptAddr, rbuf, 4, 3) && memcmp(wbuf, rbuf, 4) == 0) {
-                        confirmed = true;
-                        break;
-                    }
-                    IOSleep(2);
-                }
-                IOSleep(120);
+                uint8_t rbuf[4] = {};
+                const bool confirmed = resetGoodixChipAndRestore(s, rbuf);
                 sm8845_usbcon_printf("\r\n[touch] reset done: confirm=%u rx=%02x%02x%02x%02x irq=0x%x rst=0x%x\r\n",
                                      confirmed ? 1u : 0u, rbuf[0], rbuf[1], rbuf[2], rbuf[3],
                                      s->tlmmIrq.rd32(0x04), s->tlmmRst.rd32(0x04));
@@ -2579,8 +2709,11 @@ void touchBringupThread(void *, wait_result_t) {
         __atomic_store_n(&gFrameDmaFirstUs, firstUs, __ATOMIC_RELAXED);
         __atomic_store_n(&gFrameDmaSleeps, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&gInFrameDma, 1u, __ATOMIC_RELEASE);
-        int frc = geni_spi_transfer(&s->spi, s->frameTx, s->frameRx, totalLen, 0);
+        int frc = touchSpiTransfer(*s, s->frameTx, s->frameRx, totalLen, false);
         __atomic_store_n(&gInFrameDma, 0u, __ATOMIC_RELEASE);
+        if (frc == -16) {
+            continue;
+        }
         if (frc != 0) {
             gTouchSpiErr = gTouchSpiErr + 1;
             IOSleep(4);
@@ -2905,6 +3038,49 @@ void touchBringupThread(void *, wait_result_t) {
 
 } // namespace
 
+extern "C" int opd2515_touch_quiesce_for_sleep(int quiesce) {
+    if (!quiesce) {
+        if (__atomic_load_n(&gTouchInGestureMode, __ATOMIC_ACQUIRE) != 0u) {
+            __atomic_store_n(&gTouchNeedGestureExitReset, 1u, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&gTouchDeepSleep, 0u, __ATOMIC_RELEASE);
+        return 0;
+    }
+    __atomic_store_n(&gTouchDeepSleep, 1u, __ATOMIC_SEQ_CST);
+    // Wait up to 250 ms for ALL in-flight QUP1 SE4 SPI/DMA transfers to complete cleanly.
+    bool idle = false;
+    for (uint32_t ms = 0u; ms < 250u; ms += 2u) {
+        if (__atomic_load_n(&gSpiActive, __ATOMIC_SEQ_CST) == 0u) {
+            idle = true;
+            break;
+        }
+        IOSleep(2u);
+    }
+    if (!idle) {
+        __atomic_store_n(&gTouchDeepSleep, 0u, __ATOMIC_SEQ_CST);
+        sm8845_usbcon_printf("[touch] quiesce timeout (gSpiActive=%u) -> refuse deep sleep\r\n",
+                             __atomic_load_n(&gSpiActive, __ATOMIC_RELAXED));
+        return -60;
+    }
+    if (gTouchReady && gTouchWakeEnabled && gTouchDeepWakeEnabled && gSession && gSession->cmdAddr != 0u) {
+        // OPPO libafe_gt9966.so verified SingleTap gesture enable cmd: 0xA6 with ~0x00001000u LE.
+        const uint8_t cmd[5] = { 0xA6u, 0xFFu, 0xEFu, 0xFFu, 0xFFu };
+        uint8_t ack[8] = {};
+        const bool ok = sendGoodixCmdSync(*gSession, cmd, 5u, ack, true);
+        if (ok && ack[1] == 0x80u) {
+            IOSleep(20u);
+            __atomic_store_n(&gTouchInGestureMode, 1u, __ATOMIC_RELEASE);
+            sm8845_usbcon_printf("[touch] GT9966 SingleTap gesture armed (ack=0x80)\r\n");
+            return 1;
+        }
+        __atomic_store_n(&gTouchInGestureMode, 0u, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("[touch] GT9966 SingleTap gesture failed (ok=%u ack=0x%02x)\r\n",
+                             ok ? 1u : 0u, ack[1]);
+        return 0;
+    }
+    return 0;
+}
+
 extern "C" void opd2515_touch_get_hwmon(uint8_t *outReady, uint32_t *outMode,
                                         uint32_t *outFrames, uint32_t *outSpiErr,
                                         uint32_t *outSpiKhz, uint32_t *outPalmRejects) {
@@ -2950,6 +3126,9 @@ extern "C" void opd2515_touch_probe(void) {
     if (!PE_parse_boot_argn("touchprobe", &level, sizeof(level)) || level == 0) {
         return;
     }
+    uint32_t deepWake = 1u;
+    (void)PE_parse_boot_argn("touch-deep-wake", &deepWake, sizeof(deepWake));
+    gTouchDeepWakeEnabled = deepWake ? 1u : 0u;
     uint32_t spiMhz = 0;
     if (PE_parse_boot_argn("touchspi", &spiMhz, sizeof(spiMhz)) && spiMhz >= 19u) {
         __atomic_store_n(&gSpiTargetMaxHz, opd2515_touch::kGoodixSpiHbpMaxHz, __ATOMIC_RELEASE);

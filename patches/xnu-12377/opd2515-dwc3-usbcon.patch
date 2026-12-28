@@ -14,7 +14,7 @@ new file mode 100644
 index 0000000..1111111
 --- /dev/null
 +++ b/bsd/dev/sm8845_usbcon.c
-@@ -0,0 +1,2456 @@
+@@ -0,0 +1,2470 @@
 +/*
 + * sm8845_usbcon: live polled DWC3 USB-C CDC-ACM serial console for OPPO Pad Mini
 + * (OPD2515, Qualcomm SM8845P / Alor). Activated by boot-arg usbcon=1 (wait DTR)
@@ -57,6 +57,8 @@ index 0000000..1111111
 +extern volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8];
 +extern volatile uint64_t armcpu_ipi_sent, armcpu_ipi_interrupts;
 +extern int (*PE_halt_restart)(unsigned int type);
++int opd2515_buttons_is_screen_off(void) __attribute__((weak));
++__attribute__((weak)) int opd2515_buttons_is_screen_off(void) { return 0; }
 +
 +/* IOPlatformExpert.h halt/restart action types (kPE*CPU) */
 +#define OPD_PE_HALT_CPU                      0u
@@ -2138,7 +2140,8 @@ index 0000000..1111111
 +	uint64_t uncfg_since = 0;
 +	uint64_t susp_since = 0;
 +	uint64_t last_reconn_us = 0;
-+	uint32_t reconn_vain = 0, reconn_setups = 0;
++	uint64_t last_setup_us = 0;
++	uint32_t reconn_vain = 0, reconn_setups = 0, seen_setups = 0;
 +	uint32_t last_soffn = 0;
 +
 +	while (os_atomic_load(&u.state, acquire) == S_RUN ||
@@ -2212,15 +2215,26 @@ index 0000000..1111111
 +			}
 +		}
 +
-+		/* Auto soft-reconnect on sustained disconnect or host U3 suspend (disabled during sleep quiet). */
-+		if (os_atomic_load(&usbcon_quiet_until, acquire) != 0) {
++		/* Auto soft-reconnect on sustained disconnect or host U3 suspend (disabled during sleep quiet or screen-off unplugged). */
++		uint64_t now = now_us();
++		uint32_t dsts = rd(DWC(DSTS));
++		uint32_t lnkst = (dsts >> 18) & 0xfu;
++		uint32_t soffn = (dsts >> 3) & 0x3fffu;
++		if (u.setups != seen_setups) {
++			seen_setups = u.setups;
++			last_setup_us = now;
++		}
++		const bool screen_off_unplugged = (!u.configured && !n && !moved &&
++		    (lnkst == 5u || lnkst == 4u) &&
++		    (last_setup_us == 0 || now - last_setup_us >= 3000000ULL) &&
++		    &opd2515_buttons_is_screen_off != NULL && opd2515_buttons_is_screen_off() != 0);
++		if (screen_off_unplugged && ms < 250u) {
++			ms = 250u;
++		}
++		if (os_atomic_load(&usbcon_quiet_until, acquire) != 0 || screen_off_unplugged) {
 +			uncfg_since = 0;
 +			susp_since = 0;
 +		} else {
-+			uint64_t now = now_us();
-+			uint32_t dsts = rd(DWC(DSTS));
-+			uint32_t lnkst = (dsts >> 18) & 0xfu;
-+			uint32_t soffn = (dsts >> 3) & 0x3fffu;
 +			if (!u.configured) {
 +				susp_since = 0;
 +				if (uncfg_since == 0) {

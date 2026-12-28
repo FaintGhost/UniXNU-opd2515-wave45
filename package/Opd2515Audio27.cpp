@@ -45,7 +45,7 @@ using SinkFn = void (*)(const int16_t *frames, uint32_t count);
 constexpr uint32_t kRate          = SHENG_AUDIO_RATE;          // 48000 Hz
 constexpr uint32_t kPeriodFrames  = SHENG_AUDIO_PERIOD_FRAMES; // 480 frames (10 ms)
 constexpr uint32_t kRingFrames    = SHENG_AUDIO_RING_FRAMES;   // 65536 frames
-constexpr uint32_t kLeadFrames    = 14400u;                    // 300 ms lead
+constexpr uint32_t kLeadFrames    = 2880u;                     // 60 ms lead (6 periods; crisp lock/keyboard clicks)
 constexpr uint32_t kOutRingBytes  = kRingFrames * SHENG_AUDIO_OUT_CHANNELS * sizeof(int16_t);
 constexpr uint32_t kInRingBytes   = kRingFrames * SHENG_AUDIO_IN_CHANNELS * sizeof(int16_t);
 
@@ -64,6 +64,9 @@ SinkFn volatile  gSpeakerSink = nullptr;
 SinkFn volatile  gDpSink      = nullptr;
 volatile uint32_t gDpPresent  = 0u;
 volatile uint32_t gOutRunning = 0u;
+volatile uint32_t gStopPending = 0u;
+volatile uint64_t gStopDrainUntilFrame = 0ULL;
+volatile uint32_t gStartOutCnt = 0u;
 volatile uint32_t gInRunning  = 0u;
 volatile uint32_t gInited     = 0u;
 volatile uint32_t gSpkFrames  = 0u;
@@ -135,10 +138,26 @@ void audioPumpThread(void *, wait_result_t) {
                     gOutRing[2u * idx]      = 0;
                     gOutRing[2u * idx + 1u] = 0;
                 }
+            } else if (__atomic_load_n(&gStopPending, __ATOMIC_ACQUIRE) != 0u && written > consumed) {
+                // Drain partial final period cleanly so short chimes (lock.caf, Tock.caf) keep their tail.
+                const uint32_t avail = static_cast<uint32_t>(written - consumed);
+                const uint32_t copyN = avail < kPeriodFrames ? avail : kPeriodFrames;
+                for (uint32_t i = 0u; i < copyN; ++i) {
+                    const uint32_t idx = static_cast<uint32_t>((consumed + i) & (kRingFrames - 1u));
+                    gPeriodBuf[2u * i]      = gOutRing[2u * idx];
+                    gPeriodBuf[2u * i + 1u] = gOutRing[2u * idx + 1u];
+                    gOutRing[2u * idx]      = 0;
+                    gOutRing[2u * idx + 1u] = 0;
+                }
+                if (copyN < kPeriodFrames) {
+                    memset(&gPeriodBuf[2u * copyN], 0, (kPeriodFrames - copyN) * 2u * sizeof(int32_t));
+                }
             } else {
                 memset(gPeriodBuf, 0, sizeof(gPeriodBuf));
-                gCtrl->out_late = gCtrl->out_late + 1u;
-                __atomic_fetch_add(&gBadFrames, 1u, __ATOMIC_RELAXED);
+                if (__atomic_load_n(&gStopPending, __ATOMIC_ACQUIRE) == 0u) {
+                    gCtrl->out_late = gCtrl->out_late + 1u;
+                    __atomic_fetch_add(&gBadFrames, 1u, __ATOMIC_RELAXED);
+                }
             }
             consumed += kPeriodFrames;
             __atomic_store_n(&gCtrl->out_frames, consumed, __ATOMIC_RELEASE);
@@ -151,6 +170,20 @@ void audioPumpThread(void *, wait_result_t) {
                 dpSink(gPeriodBuf, kPeriodFrames);
             } else if (spkSink) {
                 spkSink(gPeriodBuf, kPeriodFrames);
+            }
+        }
+
+        if (__atomic_load_n(&gStopPending, __ATOMIC_ACQUIRE) != 0u) {
+            const uint64_t drainUntil = __atomic_load_n(&gStopDrainUntilFrame, __ATOMIC_ACQUIRE);
+            if (consumed >= drainUntil || playFrame >= drainUntil) {
+                if (gLock) IOLockLock(gLock);
+                if (__atomic_load_n(&gStopPending, __ATOMIC_ACQUIRE) != 0u &&
+                    __atomic_load_n(&gStopDrainUntilFrame, __ATOMIC_ACQUIRE) == drainUntil) {
+                    __atomic_store_n(&gStopPending, 0u, __ATOMIC_RELEASE);
+                    __atomic_store_n(&gOutRunning, 0u, __ATOMIC_RELEASE);
+                    updateStateLocked();
+                }
+                if (gLock) IOLockUnlock(gLock);
             }
         }
     }
@@ -173,7 +206,14 @@ int sheng_audio_request(uint32_t selector) {
     if (!gCtrl || !gLock) return -1;
     IOLockLock(gLock);
     switch (selector) {
-    case ShengAudioStartOutput:
+    case ShengAudioStartOutput: {
+        __atomic_store_n(&gStopPending, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gStopDrainUntilFrame, 0ULL, __ATOMIC_RELEASE);
+        const uint32_t sc = __atomic_fetch_add(&gStartOutCnt, 1u, __ATOMIC_RELAXED) + 1u;
+        if (sc <= 8u) {
+            sm8845_usbcon_printf("[audio27] StartOutput #%u (wasRunning=%u)\r\n",
+                                 sc, __atomic_load_n(&gOutRunning, __ATOMIC_ACQUIRE));
+        }
         if (!__atomic_load_n(&gOutRunning, __ATOMIC_ACQUIRE)) {
             if (gOutRing) memset(gOutRing, 0, kOutRingBytes);
             // Keep monotonic out_anchor_host unchanged (ShengAudioPlugIn GetZeroTimeStamp uses one shared clock).
@@ -188,8 +228,18 @@ int sheng_audio_request(uint32_t selector) {
             __atomic_store_n(&gOutRunning, 1u, __ATOMIC_RELEASE);
         }
         break;
+    }
     case ShengAudioStopOutput:
-        __atomic_store_n(&gOutRunning, 0u, __ATOMIC_RELEASE);
+        // Drain queued short system sounds (lock.caf, Tock.caf, chimes) up to 500 ms
+        // instead of cutting them off immediately when CoreAudio stops IO.
+        if (__atomic_load_n(&gOutRunning, __ATOMIC_ACQUIRE)) {
+            const uint64_t nowF = framesNow();
+            const uint64_t written = __atomic_load_n(&gCtrl->out_written, __ATOMIC_ACQUIRE);
+            uint64_t until = written > nowF ? written : (nowF + kPeriodFrames * 2u);
+            if (until > nowF + 24000ULL) until = nowF + 24000ULL;
+            __atomic_store_n(&gStopDrainUntilFrame, until, __ATOMIC_RELEASE);
+            __atomic_store_n(&gStopPending, 1u, __ATOMIC_RELEASE);
+        }
         break;
     case ShengAudioStartInput:
         if (!__atomic_load_n(&gInRunning, __ATOMIC_ACQUIRE)) {

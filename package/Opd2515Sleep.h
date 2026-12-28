@@ -13,6 +13,8 @@ int  opd2515_sleep_wake_after(int set, uint32_t seconds);
 int  opd2515_sleep_depth(int set, uint32_t depth);
 // Watchdog around the sleep, for tests: 0 off, 1 the hypervisor's, 2 the SoC's. Returns the value in force, -1 for a bad one.
 int  opd2515_sleep_guard(int set, uint32_t which);
+int  opd2515_sleep_is_active(void);
+int  opd2515_sleep_enabled(void);
 void opd2515_sleep_format_status(char *buf, size_t cap);
 #ifdef __cplusplus
 }

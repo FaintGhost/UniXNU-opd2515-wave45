@@ -75,6 +75,7 @@ uint64_t opd2515_dpu_vblank_last_abs(void);
 void     opd2515_dpu_probe_init(void);
 void     opd2515_dpu_set_backlight(int pct);
 void     opd2515_dpu_set_backlight_raw_dbv(uint32_t level);
+void     opd2515_dpu_set_restore_backlight_pct(int pct);
 void     dpoPrintStatus(void);
 int      opd2515_dpu_power_save(void);
 int      opd2515_dpu_power_back(void);
@@ -1199,15 +1200,15 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
         uint32_t targetLvl = opd2515_bl::dbv(pct);
         if (targetLvl < 1u) targetLvl = 1u;
         if (targetLvl > opd2515_disp::kDsiBlNormalMax) targetLvl = opd2515_disp::kDsiBlNormalMax;
-        // Smooth 10-step quadratic OLED fade-in (~100 ms) back to the exact pre-sleep brightness.
+        // Smooth 12-step quadratic OLED fade-in (~132 ms) back to the exact steady user brightness.
         bool restored = false;
-        for (uint32_t i = 1u; i <= 10u; ++i) {
-            uint32_t stepLvl = (i == 10u)
+        for (uint32_t i = 1u; i <= 12u; ++i) {
+            uint32_t stepLvl = (i == 12u)
                 ? targetLvl
-                : (1u + ((targetLvl > 1u ? targetLvl - 1u : 0u) * i * i) / 100u);
+                : (1u + ((targetLvl > 1u ? targetLvl - 1u : 0u) * i * i) / 144u);
             uint32_t stepPkt[2] = { 0xc0390003u, 0x51u | (((stepLvl >> 8) & 0xffu) << 8) | ((stepLvl & 0xffu) << 16) };
-            restored = dsi0SendDma(dsi, pkt, stepPkt, 2u, 8u, i == 10u ? "DCS_BL(restore)" : nullptr);
-            if (i < 10u) IOSleep(10);
+            restored = dsi0SendDma(dsi, pkt, stepPkt, 2u, 8u, i == 12u ? "DCS_BL(restore)" : nullptr);
+            if (i < 12u) IOSleep(12);
         }
         __atomic_store_n(&gBlTarget, targetLvl, __ATOMIC_RELEASE);
         if (!restored) {
@@ -1866,6 +1867,12 @@ void opd2515_dpu_set_backlight(int pct) {
         __atomic_store_n(&gBlTarget, 0u, __ATOMIC_RELEASE);
         launchWorker(kMaskBlSet);
     }
+}
+void opd2515_dpu_set_restore_backlight_pct(int pct) {
+    if (pct < 5) pct = 5;
+    if (pct > 100) pct = 100;
+    __atomic_store_n(&gBlCurPct, pct, __ATOMIC_RELEASE);
+    __atomic_store_n(&gBlTarget, opd2515_bl::dbv(pct), __ATOMIC_RELEASE);
 }
 void opd2515_dpu_set_backlight_pct(int pct) { requestBacklight(pct, true); }
 void opd2515_dpu_als_backlight_pct(int pct) { requestBacklight(pct, false); }

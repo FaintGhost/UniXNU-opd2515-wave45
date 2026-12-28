@@ -1,6 +1,6 @@
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -2353,2 +2353,23 @@
+@@ -2353,2 +2353,25 @@
  	exitval = p->p_xstat;
 +	/* Fixed service labels and numeric exit metadata only. */
 +	{
@@ -8,7 +8,9 @@
 +		static const char *const ui[] = {
 +			"Preferences", "Settings", "SpringBoard", "backboardd", "runningboardd",
 +			"WindowServer", "frontboardd", "configd", "cfprefsd", "ReportCrash",
-+			"DocumentsApp", "Files", "fileproviderd", "iconservicesagen", "iconservicesd", "wifid"
++			"DocumentsApp", "Files", "fileproviderd", "iconservicesagen", "iconservicesd", "wifid",
++			"akd", "appleaccountd", "accountsd", "cdpd", "apsd", "unixnu-anisetted",
++			"unixnu-corefp-he", "unixnu-corefp-helper"
 +		};
 +		for (unsigned i = 0; i < sizeof(ui) / sizeof(ui[0]); ++i) {
 +			if (strcmp(p->p_comm, ui[i]) != 0) {
@@ -48,7 +50,7 @@
  
  bool panic_on_exception_triage = false;
  
-@@ -957,5 +965,35 @@
+@@ -957,5 +965,43 @@
  		/* Note this may consume control flow if it decides the exception is unrecoverable. */
  		maybe_unrecoverable_exception_triage(exception, code);
  	}
@@ -58,14 +60,22 @@
 +		if (ui_bp != NULL) {
 +			static uint32_t ui_exc_logs = 0;
 +			const char *ui_name = proc_best_name(ui_bp);
-+			if (ui_exc_logs < 16 &&
++			if (ui_exc_logs < 32 &&
 +			    (strcmp(ui_name, "Files") == 0 ||
 +			     strcmp(ui_name, "Preferences") == 0 ||
 +			     strcmp(ui_name, "DocumentsApp") == 0 ||
 +			     strcmp(ui_name, "fileproviderd") == 0 ||
 +			     strcmp(ui_name, "iconservicesagen") == 0 ||
 +			     strcmp(ui_name, "iconservicesagent") == 0 ||
-+			     strcmp(ui_name, "wifid") == 0)) {
++			     strcmp(ui_name, "wifid") == 0 ||
++			     strcmp(ui_name, "akd") == 0 ||
++			     strcmp(ui_name, "appleaccountd") == 0 ||
++			     strcmp(ui_name, "accountsd") == 0 ||
++			     strcmp(ui_name, "cdpd") == 0 ||
++			     strcmp(ui_name, "apsd") == 0 ||
++			     strcmp(ui_name, "unixnu-anisetted") == 0 ||
++			     strcmp(ui_name, "unixnu-corefp-he") == 0 ||
++			     strcmp(ui_name, "unixnu-corefp-helper") == 0)) {
 +#if __arm64__
 +				arm_saved_state_t *ui_ss = find_user_regs(thread);
 +				if (ui_ss != NULL) {

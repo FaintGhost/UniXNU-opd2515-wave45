@@ -84,12 +84,22 @@ inline HbpConfig defaultHbpConfig() {
     c.edgeCornerBotPx   = 170;  // ~12.2 mm bottom corners (virtual keyboard dismiss / Dock)
     c.edgeTapMaxMs      = 220u; // quick tap <= 220 ms replays on lift; sustained grip > 220 ms drops
     c.edgeTapMaxMovePx  = 36;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     c.palmAreaTaxels    = 22;
     c.palmSpanMin       = 6;
     c.palmEdgeSpanMin   = 5;
     c.palmEdgeAreaMin   = 15;
     c.palmSatRadiusPx   = 620;  // ~45 mm
     c.palmSatHoldMs     = 250u;
+#else
+    // iPadOS 27: bottom/side edge multitasking & Home swipes must not be swallowed as palms/satellites.
+    c.palmAreaTaxels    = 30;
+    c.palmSpanMin       = 7;
+    c.palmEdgeSpanMin   = 7;
+    c.palmEdgeAreaMin   = 24;
+    c.palmSatRadiusPx   = 260;  // ~18 mm
+    c.palmSatHoldMs     = 150u;
+#endif
     c.saddleMergePct    = 88;
     c.displayRotation   = 0u;
     c.layout            = 0u;
@@ -711,7 +721,11 @@ inline void hbpSegmentBlobs(HbpEngineState &st, const int32_t *posDelta, uint32_
                                   (static_cast<int32_t>(maxSpan) >= st.cfg.palmEdgeSpanMin) &&
                                   (static_cast<int32_t>(b.areaTaxels) >= st.cfg.palmEdgeAreaMin) &&
                                   (b.elongatedAlongBorder || b.aspectQ8 >= 430); // aspect >= 1.68
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
             const bool hugeMajor = (b.major01Mm >= 210); // >= 21.0 mm (2x normal fingertip)
+#else
+            const bool hugeMajor = (b.major01Mm >= 260); // >= 26.0 mm (allow thumb/angled edge swipes on iPadOS)
+#endif
             b.isPalm = hugeArea || wideBoth || edgeLong || hugeMajor;
         }
     }
@@ -1020,17 +1034,25 @@ inline void processHbpFrame(
         }
 
         // Per-contact role classification (one-way ratchet for Palm & Cancelled!)
+#if !defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX
+        const bool inEdgeGestureZone = (bl.py < 180) || (bl.py > (kPanelMaxY - 180)) ||
+                                       (bl.px < 180) || (bl.px > (kPanelMaxX - 180));
+        const bool exemptEdgeTip = inEdgeGestureZone && (bl.areaTaxels <= 12u) && (bl.major01Mm < 150);
+#else
+        const bool exemptEdgeTip = false;
+#endif
         if (sl.everPalm || bl.isPalm) {
             if (!sl.everPalm) st.stats.palmRejects++;
             sl.everPalm = true;
             sl.role = kRolePalm;
         } else if (sl.everCancelled) {
             sl.role = kRoleCancelled;
-        } else if (st.cfg.palmRejectEnable && isNew && hbpIsNearRecentPalm(st, bl.px, bl.py, nowMs)) {
+        } else if (st.cfg.palmRejectEnable && isNew && !exemptEdgeTip &&
+                   hbpIsNearRecentPalm(st, bl.px, bl.py, nowMs)) {
             sl.everPalm = true; // lock satellite until lift
             sl.role = kRolePalmSatellite;
             st.stats.palmSatRejects++;
-        } else if (st.cfg.palmRejectEnable && !isNew && sl.ageFrames <= 3u &&
+        } else if (st.cfg.palmRejectEnable && !isNew && !exemptEdgeTip && sl.ageFrames <= 3u &&
                    sl.hidSlot >= 0 && hbpIsNearRecentPalm(st, bl.px, bl.py, nowMs) &&
                    bl.areaTaxels >= 12u) {
             // Fragment landed slightly before main palm blob formed -> retroactive cancel!

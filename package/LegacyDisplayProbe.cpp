@@ -70,7 +70,7 @@ bool opd2515_dpu_set_fps(uint32_t);
 uint32_t opd2515_dpu_get_fps(void);
 void opd2515_dpu_idle_tick(uint32_t, uint32_t, int);
 extern volatile uint64_t opd2515_ui_touch_abs, opd2515_ui_hid_abs;
-volatile uint64_t opd2515_ui_swap_abs, opd2515_ui_fast_swap_abs;
+volatile uint64_t opd2515_ui_swap_abs, opd2515_ui_fast_swap_abs, opd2515_ui_blank_abs;
 volatile uint32_t opd2515_ui_swap_boost = 1u;
 
 static bool directRequested() {
@@ -380,6 +380,8 @@ void native_legacy_swap_validation_observed(bool accepted,unsigned reason,const 
     native_legacy_swap_validation_checkpoint(accepted,reason,request,surface);
     if (accepted) {
         const uint64_t now = mach_absolute_time();
+        if (reason == 5 || __atomic_load_n(&opd2515_ui_blank_abs, __ATOMIC_RELAXED))
+            __atomic_store_n(&opd2515_ui_blank_abs, reason == 5 ? now : 0, __ATOMIC_RELEASE);
         const uint64_t last = __atomic_exchange_n(&opd2515_ui_swap_abs, now, __ATOMIC_ACQ_REL);
         uint64_t ns = 0;
         if (last && now > last) absolutetime_to_nanoseconds(now - last, &ns);

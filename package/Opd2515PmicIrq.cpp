@@ -200,11 +200,24 @@ struct WakePin {
 };
 // The Hall sensor of the cover (BU52053NVX, output low near the magnet): the tablet's own sensor registry has "dri_irq_num 88,
 // irq_is_chip_pin 1". The audio processor reads it while awake. Both edges arrive, only an open cover wakes.
-static_assert(pdcIntid(136u) == OPD_COVER_INTID && pdcIntid(139u) == OPD_PLUG_INTID, "the pins and their interrupts");
+static_assert(pdcIntid(136u) == OPD_COVER_INTID && pdcIntid(139u) == OPD_PLUG_INTID && pdcIntid(182u) == OPD_TOUCH_INTID, "the pins and their interrupts");
 WakePin gCover = {88u, 136u, kPdcBothEdges, nullptr, 0u, 0u, 1, 0u, 0u};
 // The charge pump, which pulls the line low for a moment when a charger is plugged in (Opd2515FastChg.cpp). In use only for a sleep.
 WakePin gPlug = {61u, 139u, kPdcFalling, nullptr, 0u, 0u, 1, 0u, 0u};
-void onWakePin(void *pin) { WakePin *w = static_cast<WakePin *>(pin); w->hits = w->hits + 1u; }
+// Goodix GT9966 touch IRQ (TLMM GPIO 55, PDC pin 182, GIC SPI 506), armed only after GT9966 confirms SingleTap gesture mode.
+WakePin gTouch = {55u, 182u, kPdcFalling, nullptr, 0u, 0u, 1, 0u, 0u};
+volatile uint32_t gTouchSleepHits = 0u;
+void onWakePin(void *pin) {
+    WakePin *w = static_cast<WakePin *>(pin);
+    w->hits = w->hits + 1u;
+    if (w == &gTouch) {
+        const uint32_t n = __atomic_add_fetch(&gTouchSleepHits, 1u, __ATOMIC_RELAXED);
+        if (n >= 32u && w->on) {
+            (void)armcpu_spi_mask(OPD_TOUCH_INTID, true);
+            w->on = 0u;
+        }
+    }
+}
 
 int wakePinSet(WakePin &w, bool on) {
     const uint32_t cfg = pdcConfigReg(w.pdcPin);
@@ -256,9 +269,10 @@ int cmdPirq(const char *line) {   // pirq | pirq batt | pirq pins | pirq alarm <
     if (!line || strncmp(line, "pirq", 4) != 0 || (line[4] != '\0' && line[4] != ' ')) return 0;
     if (strncmp(line, "pirq alarm ", 11) == 0)
         sm8845_usbcon_printf("\r\n[pirq] alarm rc=%d\r\n", opd2515_pmic_alarm(static_cast<uint32_t>(strtoul(line + 11, nullptr, 0))));
-    if (strcmp(line, "pirq pins") == 0) {   // the cover and the charger, awake: the last sleep's setting, edges seen, level now
+    if (strcmp(line, "pirq pins") == 0) {   // the cover, charger and touch wake pins, awake: the last sleep's setting, edges seen, level now
         wakePinShow("cover", gCover);
         wakePinShow("plug", gPlug);
+        wakePinShow("touch", gTouch);
         return 1;
     }
     if (strcmp(line, "pirq batt") == 0) {
@@ -322,6 +336,18 @@ extern "C" int opd2515_cover_should_wake(void) { return gCover.on && gCover.va &
 extern "C" int opd2515_plug_wake_set(int on) { return plugSet(on != 0); }
 
 extern "C" int opd2515_plug_should_wake(void) { return gPlug.on ? OpdPmicPlug : OpdPmicNone; }
+
+extern "C" int opd2515_touch_wake_set(int on) {
+    if (!on) {
+        (void)wakePinSet(gTouch, false);
+        return 0;
+    }
+    __atomic_store_n(&gTouchSleepHits, 0u, __ATOMIC_RELEASE);
+    if (gTouch.rc == 0) (void)armcpu_spi_mask(OPD_TOUCH_INTID, false);
+    return wakePinSet(gTouch, true) == 0 ? 1 : 0;
+}
+
+extern "C" int opd2515_touch_should_wake(void) { return gTouch.on ? OpdPmicTouch : OpdPmicNone; }
 
 extern "C" int opd2515_pmic_irq_armed(void) { return gArmed ? 1 : 0; }
 

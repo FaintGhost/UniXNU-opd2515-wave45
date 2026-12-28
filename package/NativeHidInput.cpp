@@ -74,14 +74,19 @@ static const unsigned char touchDescriptor[]={
 };
 // Report 4: USB-IF Sensor Page (0x20) 3D Accelerometer (0x73), X/Y/Z (0x0453..0x0455) in milli-g (Unit Exponent -3).
 // Report 5: USB-IF Sensor Page (0x20) Device Orientation (0x8A), Tilt X/Y/Z (0x047F..0x0481) in 0.01 deg (Unit Exponent -2).
-// Parsed natively by IOHIDEventDriver::parseAccelElement + parseDeviceOrientationElement on iPadOS 27 (IOHIDFamily-2238.120.5).
+// Report 6: Apple Vendor Motion (0xFF0C) discrete orientation usages 0x64..0x6A (7 bits + 1 bit pad).
+// Disassembled 24A446 IOHIDEventDriver::parseDeviceOrientationElement -> kIOHIDOrientationTypeCMUsage.
 static const unsigned char sensorDescriptor[]={
     0x05,0x20,0x09,0x73,0xa1,0x01,0x85,0x04,
     0x0a,0x53,0x04,0x0a,0x54,0x04,0x0a,0x55,0x04,
     0x16,0x00,0x80,0x26,0xff,0x7f,0x55,0x0d,0x75,0x10,0x95,0x03,0x81,0x02,0xc0,
     0x05,0x20,0x09,0x8a,0xa1,0x01,0x85,0x05,
     0x0a,0x7f,0x04,0x0a,0x80,0x04,0x0a,0x81,0x04,
-    0x16,0xb0,0xb9,0x26,0x50,0x46,0x55,0x0e,0x75,0x10,0x95,0x03,0x81,0x02,0xc0
+    0x16,0xb0,0xb9,0x26,0x50,0x46,0x55,0x0e,0x75,0x10,0x95,0x03,0x81,0x02,0xc0,
+    0x05,0x20,0x09,0x8a,0xa1,0x01,0x85,0x06,
+    0x06,0x0c,0xff,0x19,0x64,0x29,0x6a,0x15,0x00,0x25,0x01,
+    0x75,0x01,0x95,0x07,0x81,0x02,
+    0x75,0x01,0x95,0x01,0x81,0x03,0xc0
 };
 #define TOUCH_FINGERS 10
 // Edge contacts (int-163). A contact that starts within ~3 mm of a panel edge carries kIOHIDDigitizerEventFromEdgeTip (0x800) in its
@@ -421,33 +426,54 @@ class NativeHidInput : public IOHIDDevice {
             buf->release();
         }
         // Report 5: Tilt orientation (0.01 deg) when debounced 4-way orientation changes
-        if(s->orient>=0 && s->orient<=3 && s->orient!=self->lastOrient) {
-            static constexpr int16_t kTiltDeg[4][3]={
-                {    0,  9000, 0}, // 0: Portrait (0 deg)
-                { 9000,     0, 0}, // 1: Landscape Right (90 deg)
-                {    0, -9000, 0}, // 2: Portrait Upside Down (180 deg)
-                {-9000,     0, 0}, // 3: Landscape Left (270 deg)
-            };
-            const int16_t tx=kTiltDeg[s->orient][0], ty=kTiltDeg[s->orient][1], tz=kTiltDeg[s->orient][2];
-            unsigned char tiltRep[7]={
-                5,
-                static_cast<unsigned char>(tx & 0xff), static_cast<unsigned char>((tx >> 8) & 0xff),
-                static_cast<unsigned char>(ty & 0xff), static_cast<unsigned char>((ty >> 8) & 0xff),
-                static_cast<unsigned char>(tz & 0xff), static_cast<unsigned char>((tz >> 8) & 0xff),
-            };
-            if(IOBufferMemoryDescriptor *tbuf=IOBufferMemoryDescriptor::withBytes(tiltRep,sizeof(tiltRep),kIODirectionNone)) {
-                const IOReturn trc=self->submitReport(tbuf);
-                static uint32_t sR5Logs=0;
-                if(sR5Logs<4){++sR5Logs;sm8845_usbcon_printf("[hid-sns] r5 rc=0x%x orient=%d tilt=(%d,%d,%d)\r\n",(unsigned)trc,s->orient,tx,ty,tz);}
-                if(trc==kIOReturnSuccess) {
-                    self->lastOrient=s->orient;
+        if(s->orient>=0 && s->orient<=3 && (s->orient!=self->lastTiltOrient || s->orient!=self->lastCmOrient)) {
+            if(s->orient!=self->lastTiltOrient) {
+                static constexpr int16_t kTiltDeg[4][3]={
+                    {    0,  9000, 0}, // 0: Portrait (0 deg)
+                    { 9000,     0, 0}, // 1: Landscape Right (90 deg)
+                    {    0, -9000, 0}, // 2: Portrait Upside Down (180 deg)
+                    {-9000,     0, 0}, // 3: Landscape Left (270 deg)
+                };
+                const int16_t tx=kTiltDeg[s->orient][0], ty=kTiltDeg[s->orient][1], tz=kTiltDeg[s->orient][2];
+                unsigned char tiltRep[7]={
+                    5,
+                    static_cast<unsigned char>(tx & 0xff), static_cast<unsigned char>((tx >> 8) & 0xff),
+                    static_cast<unsigned char>(ty & 0xff), static_cast<unsigned char>((ty >> 8) & 0xff),
+                    static_cast<unsigned char>(tz & 0xff), static_cast<unsigned char>((tz >> 8) & 0xff),
+                };
+                if(IOBufferMemoryDescriptor *tbuf=IOBufferMemoryDescriptor::withBytes(tiltRep,sizeof(tiltRep),kIODirectionNone)) {
+                    IOReturn trc=self->submitReport(tbuf);
+                    static uint32_t sR5Logs=0;
+                    if(sR5Logs<4){++sR5Logs;sm8845_usbcon_printf("[hid-sns] r5 rc=0x%x orient=%d tilt=(%d,%d,%d)\r\n",(unsigned)trc,s->orient,tx,ty,tz);}
+                    tbuf->release();
+                    if(trc==kIOReturnSuccess) self->lastTiltOrient=s->orient;
                 }
-                tbuf->release();
+            }
+            if(s->orient!=self->lastCmOrient) {
+                // Report 6: Apple Vendor Motion (0xFF0C) discrete orientation usage rising edge.
+                // Opd2515OrientProto: 0=Portrait(0x65), 1=LeftEdgeUp/LandscapeRight(0x68),
+                //                     2=PortraitUpsideDown(0x66), 3=RightEdgeUp/LandscapeLeft(0x67).
+                static constexpr uint8_t kCmUsageBit[4]={
+                    1u << 1, // 0x65 Portrait
+                    1u << 4, // 0x68 LandscapeRight
+                    1u << 2, // 0x66 PortraitUpsideDown
+                    1u << 3, // 0x67 LandscapeLeft
+                };
+                const uint8_t cmMask=kCmUsageBit[s->orient];
+                unsigned char cmRep[2]={6, cmMask};
+                if(IOBufferMemoryDescriptor *cbuf=IOBufferMemoryDescriptor::withBytes(cmRep,sizeof(cmRep),kIODirectionNone)) {
+                    IOReturn crc=self->submitReport(cbuf);
+                    static uint32_t sR6Logs=0;
+                    if(sR6Logs<8){++sR6Logs;sm8845_usbcon_printf("[hid-sns] r6 rc=0x%x orient=%d mask=0x%02x\r\n",(unsigned)crc,s->orient,cmMask);}
+                    cbuf->release();
+                    if(crc==kIOReturnSuccess) self->lastCmOrient=s->orient;
+                }
             }
         }
         return kIOReturnSuccess;
     }
-    int32_t lastOrient=-1;
+    int32_t lastTiltOrient=-1;
+    int32_t lastCmOrient=-1;
     bool hasEventDriverCached() {
         if(!eventDriverFound) {
             IORegistryEntry *driver=eventDriver(this,4);

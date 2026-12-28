@@ -33,6 +33,7 @@
 
 using namespace opd2515_power;
 extern "C" int opd2515_buttons_is_screen_off(void);
+extern "C" int opd2515_sleep_enabled(void);
 extern "C" int opd2515_buttons_is_sleep_paced(void);
 
 typedef struct processor *processor_t;
@@ -1193,6 +1194,17 @@ static void govTickOnce() {
     const bool fastSwapActive  = (fastSwapAbs != 0ULL && absDeltaMs(nowAbs, fastSwapAbs) < 60ULL);
     const bool off             = opd2515_buttons_is_screen_off() != 0;
     const bool pacedOff        = opd2515_buttons_is_sleep_paced() != 0;
+    static bool sIdleDeepPaced = false;
+    static uint32_t sIdleModeBeforeOff = 1u;
+    const bool sleepOwned = (opd2515_lpm_is_sleeping() != 0) || (opd2515_sleep_enabled() != 0);
+    if (sIdleDeepPaced && (!off || sleepOwned)) {
+        (void)opd2515_psci_idle_set_mode(sIdleModeBeforeOff);
+        sIdleDeepPaced = false;
+    } else if (!sleepOwned && pacedOff && !sIdleDeepPaced) {
+        sIdleModeBeforeOff = opd2515_psci_idle_get_mode();
+        (void)opd2515_psci_idle_set_mode(3u); // OSI CL5/SS3 while screen-off idle
+        sIdleDeepPaced = true;
+    }
     const bool swapBoostOn     = (__atomic_load_n(&opd2515_ui_swap_boost, __ATOMIC_ACQUIRE) != 0u);
     const uint64_t lastUiInput = touchAbs > hidAbs ? touchAbs : hidAbs;
     const bool animation = fastSwapActive && swapBoostOn && lastUiInput && absDeltaMs(nowAbs, lastUiInput) < 900ULL;
