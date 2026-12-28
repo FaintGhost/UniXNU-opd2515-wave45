@@ -48,6 +48,7 @@ void opd2515_touch_probe(void);
 void native_hid_input_probe(void);
 void opd2515_backlight_set_screen_off(int off);
 int  opd2515_backlight27_is_active(void);
+bool opd2515_backlight27_request_wake(void);
 bool opd2515_dpu_panel_transition(bool sleepIn, uint64_t epoch);
 void opd2515_sensors_set_sleep(int sleep);
 void opd2515_penchg_set_screen_on(int on);
@@ -374,9 +375,11 @@ void spmiButtonPollThread(void *, wait_result_t) {
         if ((mask & 2u) && !(prevMask & 2u)) {
             pressedAt = now;
             longPress = false;
-            // If panel is currently asleep/off, wake DPU + touch + backlight immediately on Power press
-            // and suppress release toggle so SpringBoard receives one clean wake press without fighting.
-            if (opd2515_buttons_is_screen_off() != 0) {
+            // Keep sampling both edges while the display worker runs SLPOUT and the OLED fade.
+            if (opd2515_backlight27_request_wake()) {
+                suppressReleaseToggle = true;
+                sm8845_usbcon_printf("[btn] power-wake queued tick=%llu\r\n", static_cast<unsigned long long>(now));
+            } else if (!opd2515_backlight27_is_active() && opd2515_buttons_is_screen_off() != 0) {
                 suppressReleaseToggle = true;
                 applyScreenOffState(false, "pwr-wake");
             }
@@ -400,9 +403,10 @@ void spmiButtonPollThread(void *, wait_result_t) {
         if (mask != prevMask) {
             __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
             if ((prevMask ^ mask) & 2u) {
-                sm8845_usbcon_printf("[btn] power=%u sink=%u off=%d bl=%u\r\n", (mask >> 1) & 1u,
+                sm8845_usbcon_printf("[btn] power=%u sink=%u off=%d bl=%u tick=%llu\r\n", (mask >> 1) & 1u,
                     __atomic_load_n(&gNativeButtonsSink, __ATOMIC_ACQUIRE) ? 1u : 0u,
-                    opd2515_buttons_is_screen_off(), opd2515_backlight27_is_active() ? 1u : 0u);
+                    opd2515_buttons_is_screen_off(), opd2515_backlight27_is_active() ? 1u : 0u,
+                    static_cast<unsigned long long>(now));
             }
             prevMask = mask;
             if (void (*sink)(void *, uint32_t) = __atomic_load_n(&gNativeButtonsSink, __ATOMIC_ACQUIRE)) {

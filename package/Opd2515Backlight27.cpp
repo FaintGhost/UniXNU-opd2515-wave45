@@ -23,6 +23,7 @@ void opd2515_backlight_publish(int pct);
 void opd2515_backlight27_probe(void);
 void opd2515_backlight_set_screen_off(int off);
 int opd2515_backlight27_is_active(void);
+bool opd2515_backlight27_request_wake(void);
 uint32_t opd2515_backlight27_requests(void);
 void opd2515_buttons_set_screen_off(int off, const char *reason);
 extern volatile uint32_t native_legacy_panel_off;
@@ -38,40 +39,38 @@ int gLastPct = 55;
 uint32_t gRequests = 0;
 uint64_t gManualOffUntil = 0;
 
+// A dequeued fade can still be cancelled until the panel transition commits.
+bool gFadingOff = false;
+
 void screenTransitionWork(thread_call_param_t, thread_call_param_t) {
     for (;;) {
         IOLockLock(gLock);
         const int32_t want = gPendingOff;
         gPendingOff = -1;
+        gFadingOff = (want == 1);
         const int startPct = gLastPct > 0 ? gLastPct : 55;
         IOLockUnlock(gLock);
         if (want != 0 && want != 1) break;
         if (want == 1) {
             // Smooth ~288 ms Gamma-2.0 OLED fade-out down to DBV 0 using raw DCS 0x51 writes
             // so gLastPct and gBlCurPct are never clobbered before wake restoration.
-            bool aborted = false;
             if (__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) == 0u) {
                 const uint32_t startDbv = opd2515_bl::dbv(startPct);
                 for (int i = 23; i >= 0; --i) {
                     IOLockLock(gLock);
                     const bool wakePending = (gPendingOff == 0);
-                    const int restorePct = gLastPct > 0 ? gLastPct : 55;
                     IOLockUnlock(gLock);
-                    if (wakePending) {
-                        opd2515_dpu_set_backlight_raw_dbv(opd2515_bl::dbv(restorePct));
-                        aborted = true;
-                        break;
-                    }
+                    if (wakePending) break;
                     const uint32_t dbv = (startDbv * static_cast<uint32_t>(i) * static_cast<uint32_t>(i)) / (24u * 24u);
                     opd2515_dpu_set_backlight_raw_dbv(dbv);
                     IOSleep(12);
                 }
             }
-            if (aborted) continue;
             IOLockLock(gLock);
-            const bool wakeAfterFade = (gPendingOff == 0);
+            const bool cancelled = (gPendingOff == 0);
+            if (cancelled) opd2515_dpu_set_backlight(gLastPct);
             IOLockUnlock(gLock);
-            if (wakeAfterFade) continue;
+            if (cancelled) continue;
             opd2515_buttons_set_screen_off(1, "bl");
         } else {
             opd2515_buttons_set_screen_off(0, "bl");
@@ -182,7 +181,7 @@ public:
             const uint32_t off = __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE);
             if (!off || mach_absolute_time() >= gManualOffUntil) {
                 gLastPct = pct;
-                if (off || gPendingOff == 1) {
+                if (off || gFadingOff || gPendingOff == 1) {
                     gManualOffUntil = 0;
                     // Override any queued OFF and wake through the unified screen-state owner
                     // so DPU ULPS, Goodix touch, and backlight come up together.
@@ -220,7 +219,7 @@ extern "C" void opd2515_backlight_publish(int pct) {
     if (!gLock) return;
     IOLockLock(gLock);
     if (gService && !__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) &&
-        pct == opd2515_dpu_get_backlight_pct() && pct > 0 && gPendingOff != 1) {
+        pct == opd2515_dpu_get_backlight_pct() && pct > 0 && gPendingOff != 1 && !gFadingOff) {
         gLastPct = pct;
         publish(gService, pct);
     }
@@ -230,8 +229,8 @@ extern "C" void opd2515_backlight_publish(int pct) {
 extern "C" void opd2515_backlight_set_screen_off(int off) {
     if (!gLock) return;
     IOLockLock(gLock);
-    // Direct screen transition supersedes any stale queued opposite request.
-    if (gPendingOff == (off ? 0 : 1)) {
+    // A wake arriving between the final fade check and SLPIN must run next.
+    if (!(off && gFadingOff) && gPendingOff == (off ? 0 : 1)) {
         gPendingOff = -1;
     }
     if (off) {
@@ -248,6 +247,17 @@ extern "C" void opd2515_backlight_set_screen_off(int off) {
     IOLockUnlock(gLock);
 }
 
+extern "C" bool opd2515_backlight27_request_wake(void) {
+    if (!opd2515_backlight27_is_active() || !gScreenCall) return false;
+    IOLockLock(gLock);
+    const bool wake = gPendingOff == 1 || gFadingOff ||
+                      __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u;
+    if (wake) scheduleScreenStateLocked(0);
+    IOLockUnlock(gLock);
+    if (wake) thread_call_enter(gScreenCall);
+    return wake;
+}
+
 extern "C" uint32_t opd2515_backlight27_requests(void) {
     return __atomic_load_n(&gRequests, __ATOMIC_RELAXED);
 }
@@ -261,7 +271,9 @@ extern "C" void opd2515_backlight27_probe(void) {
     if (!PE_parse_boot_argn("backlight", &enabled, sizeof(enabled)) || !enabled || gLock) return;
     gLock = IOLockAlloc();
     if (!gLock) return;
-    if (!gScreenCall) gScreenCall = thread_call_allocate(screenTransitionWork, nullptr);
+    if (!gScreenCall) gScreenCall = thread_call_allocate_with_options(
+        screenTransitionWork, nullptr, THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
+    if (!gScreenCall) return;
     const int cur = opd2515_dpu_get_backlight_pct();
     gLastPct = cur > 0 ? cur : 55;
     IOService *provider = IOService::getPlatform();
