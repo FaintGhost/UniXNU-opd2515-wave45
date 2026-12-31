@@ -42,7 +42,7 @@ extern "C" {
 void opd2515_touch_hid_start(void);
 void opd2515_touch_hid_set_mode(uint32_t mode); // 1=touch, 2=mouse, 3=both, 4=trackpad
 uint32_t opd2515_touch_hid_get_mode(void);
-void opd2515_touch_hid_tick(void);
+void opd2515_touch_hid_tick(bool awake);
 void opd2515_touch_hid_print_status(void);
 void opd2515_touch_hid_print_gesture_status(void);
 void opd2515_touch_hid_get_kbd_perf(uint32_t *p50Us, uint32_t *p95Us, uint32_t *cnt);
@@ -899,6 +899,22 @@ static unsigned parseIntList(const char *p, int32_t *out, unsigned maxN) {
     return n;
 }
 
+static unsigned parseTestGesture(const char *p, int32_t *values, unsigned capacity) {
+    unsigned count = 0;
+    for (p = skipSpaces(p); *p; p = skipSpaces(p)) {
+        if (count == capacity || *p < '0' || *p > '9') return 0;
+        int value = 0;
+        while (*p >= '0' && *p <= '9') {
+            value = value * 10 + (*p++ - '0');
+            if (value > 9999) return 0;
+        }
+        if (*p && *p != ' ' && *p != '\t' && *p != ',') return 0;
+        if (*p == ',') ++p;
+        values[count++] = value;
+    }
+    return count;
+}
+
 static uint32_t gMultiStageN = 0u;
 static int32_t  gMultiStageId[5] = {};
 static int32_t  gMultiStageX[5] = {};
@@ -1329,11 +1345,9 @@ static int opd2515TouchUsbconCmd(const char *line) {
         return 1;
     }
     if (strncmp(arg, "tap", 3) == 0 && (arg[3] == '\0' || arg[3] == ' ' || arg[3] == '\t')) {
-        int32_t tx = 0, ty = 0;
-        if (parseTwoInts(arg + 3, &tx, &ty)) {
-            sm8845_usbcon_printf("\r\n[touch] injecting tap at (%d,%d) mode=%s...\r\n",
-                                 tx, ty, modeName(opd2515_touch_hid_get_mode()));
-            opd2515_touch_hid_inject_tap(tx, ty);
+        int32_t point[2];
+        if (parseTestGesture(arg + 3, point, 2) == 2) {
+            opd2515_touch_hid_inject_tap(point[0], point[1]);
         } else {
             sm8845_usbcon_printf("\r\n[touch] usage: touch tap <x> <y>\r\n");
         }
@@ -1401,10 +1415,9 @@ static int opd2515TouchUsbconCmd(const char *line) {
     }
     if (strncmp(arg, "drag", 4) == 0 && (arg[4] == '\0' || arg[4] == ' ' || arg[4] == '\t')) {
         int32_t v[5] = {};
-        unsigned n = parseIntList(arg + 4, v, 5);
+        unsigned n = parseTestGesture(arg + 4, v, 5);
         if (n >= 4) {
-            uint32_t dur = (n >= 5 && v[4] > 0) ? static_cast<uint32_t>(v[4]) : 240u;
-            opd2515_touch_hid_inject_drag(v[0], v[1], v[2], v[3], dur);
+            opd2515_touch_hid_inject_drag(v[0], v[1], v[2], v[3], n == 5 ? (uint32_t)v[4] : 240u);
         } else {
             sm8845_usbcon_printf("\r\n[touch] usage: touch drag <x1> <y1> <x2> <y2> [dur_ms]\r\n");
         }
@@ -2284,6 +2297,7 @@ void touchBringupThread(void *, wait_result_t) {
     (void)PE_parse_boot_argn("touch-wake", &tw, sizeof(tw));
     gTouchWakeEnabled = tw ? 1u : 0u;
     for (;;) {
+        opd2515_touch_hid_tick(gHidEnable && native_legacy_retirement_calls > 0 && !gTouchSleeping && !gTouchDeepSleep);
         if (__atomic_load_n(&gTouchDeepSleep, __ATOMIC_ACQUIRE) != 0u) {
             IOSleep(200u);
             continue;
@@ -2816,9 +2830,6 @@ void touchBringupThread(void *, wait_result_t) {
                     }
                 }
             }
-            if (gHidEnable && native_legacy_retirement_calls > 0) {
-                opd2515_touch_hid_tick();
-            }
             continue;
         }
         if (fbuf[9] & 0x10u) {
@@ -3011,10 +3022,6 @@ void touchBringupThread(void *, wait_result_t) {
                 }
             }
             prevCount = valid;
-        } else {
-            if (gHidEnable && native_legacy_retirement_calls > 0) {
-                opd2515_touch_hid_tick();
-            }
         }
         // Wake up ~2 ms before the next 120 Hz (8333 us) frame boundary anchored to spiT0 so
         // the 20 us short-header poll catches the very moment GT9966 raises 0x80!

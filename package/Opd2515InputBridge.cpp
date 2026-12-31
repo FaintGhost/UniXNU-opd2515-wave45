@@ -255,7 +255,25 @@ void publishTouchFrame(uint32_t n, const int *xs, const int *ys, const int *ids)
     }
 }
 
+// USB queues one gesture. Only the Goodix thread publishes contacts and lifts.
+struct TestGesture {
+    int32_t x, y, endX, endY;
+    uint32_t durationMs;
+    uint64_t start;
+    bool atEnd;
+};
+TestGesture gesture;
+bool gesturePending;
+
+void finishGesture(const char *status) {
+    if (!__atomic_load_n(&gesturePending, __ATOMIC_ACQUIRE)) return;
+    if (gesture.start) publishTouchFrame(0, nullptr, nullptr, nullptr);
+    sm8845_usbcon_printf("\r\n[ui-test] %s reports=%u\r\n", status, native_touch_hid_reports);
+    __atomic_store_n(&gesturePending, false, __ATOMIC_RELEASE);
+}
+
 void onGoodixTouchFrame(void *) {
+    finishGesture("interrupted");
     if (__atomic_load_n(&gStylusActive, __ATOMIC_ACQUIRE) != 0u) {
         return; // Stylus tip has priority while down
     }
@@ -847,6 +865,7 @@ void opd2515_touch_hid_stylus(uint8_t flags, uint16_t x, uint16_t y,
                               uint16_t /*pressure*/, int8_t /*tiltX*/, int8_t /*tiltY*/,
                               uint64_t /*captureAbs*/) {
     const bool tipDown = (flags & 1u) != 0u;
+    if (tipDown) finishGesture("interrupted");
     const uint32_t maxX = opd2515_touch_max_x ? opd2515_touch_max_x : 1680u;
     const uint32_t maxY = opd2515_touch_max_y ? opd2515_touch_max_y : 2520u;
     if (tipDown) {
@@ -865,7 +884,29 @@ void opd2515_touch_hid_stylus(uint8_t flags, uint16_t x, uint16_t y,
 void opd2515_touch_hid_start(void) {}
 void opd2515_touch_hid_set_mode(uint32_t) {}
 uint32_t opd2515_touch_hid_get_mode(void) { return 1u; }
-void opd2515_touch_hid_tick(void) {}
+void opd2515_touch_hid_tick(bool awake) {
+    if (!__atomic_load_n(&gesturePending, __ATOMIC_ACQUIRE)) return;
+    if (!awake || opd2515_buttons_is_screen_off() || opd2515_touch_count || gStylusActive ||
+        !__atomic_load_n(&gNativeTouchSink, __ATOMIC_ACQUIRE)) {
+        finishGesture("interrupted");
+        return;
+    }
+    if (gesture.atEnd) {
+        finishGesture("done");
+        return;
+    }
+    const uint64_t now = mach_absolute_time();
+    if (!gesture.start) gesture.start = now;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(now - gesture.start, &ns);
+    const uint32_t duration = gesture.durationMs;
+    gesture.atEnd = ns / 1000000 >= duration;
+    const int elapsed = gesture.atEnd ? (int)duration : (int)(ns / 1000000);
+    const int x = normCoord(gesture.x + (gesture.endX - gesture.x) * elapsed / (int)duration, opd2515_touch_max_x);
+    const int y = normCoord(gesture.y + (gesture.endY - gesture.y) * elapsed / (int)duration, opd2515_touch_max_y);
+    const int id = 1;
+    publishTouchFrame(1, &x, &y, &id);
+}
 void opd2515_touch_hid_print_status(void) {
     sm8845_usbcon_printf("[hid-bridge] iPadOS 27 native touch active, reports=%u\r\n", native_touch_hid_reports);
 }
@@ -884,11 +925,27 @@ void opd2515_touch_hid_get_kbd_perf(uint32_t *p50Us, uint32_t *p95Us, uint32_t *
 void opd2515_touch_hid_sim_gesture(uint32_t) {}
 void opd2515_touch_hid_dump_ioreg(void) {}
 void opd2515_touch_hid_sync_uuid(void) {}
-void opd2515_touch_hid_inject_tap(int32_t, int32_t) {}
+void opd2515_touch_hid_inject_drag(int32_t x, int32_t y, int32_t endX, int32_t endY, uint32_t ms) {
+    unsigned enabled = 0;
+    if (!PE_parse_boot_argn("ui-test", &enabled, sizeof(enabled)) || enabled != 1 ||
+        !__atomic_load_n(&gNativeTouchSink, __ATOMIC_ACQUIRE) || opd2515_buttons_is_screen_off() ||
+        native_touch_count || gStylusActive || __atomic_load_n(&gesturePending, __ATOMIC_ACQUIRE) ||
+        (uint32_t)x >= opd2515_touch_max_x || (uint32_t)endX >= opd2515_touch_max_x ||
+        (uint32_t)y >= opd2515_touch_max_y || (uint32_t)endY >= opd2515_touch_max_y ||
+        ms < 16 || ms > 2000) {
+        sm8845_usbcon_printf("\r\n[ui-test] refused\r\n");
+        return;
+    }
+    gesture = {x, y, endX, endY, ms, 0, false};
+    __atomic_store_n(&gesturePending, true, __ATOMIC_RELEASE);
+    sm8845_usbcon_printf("\r\n[ui-test] queued reports=%u\r\n", native_touch_hid_reports);
+}
+void opd2515_touch_hid_inject_tap(int32_t x, int32_t y) {
+    opd2515_touch_hid_inject_drag(x, y, x, y, 80);
+}
 void opd2515_touch_hid_inject_move(int32_t, int32_t) {}
 void opd2515_touch_hid_inject_dblclick(int32_t, int32_t) {}
 void opd2515_touch_hid_inject_rclick(int32_t, int32_t) {}
-void opd2515_touch_hid_inject_drag(int32_t, int32_t, int32_t, int32_t, uint32_t) {}
 void opd2515_touch_hid_inject_drag2(int32_t, int32_t, int32_t, int32_t, uint32_t) {}
 void opd2515_touch_hid_inject_pinch(int32_t, int32_t, int32_t, int32_t, uint32_t) {}
 void opd2515_touch_hid_inject_hold(int32_t, int32_t, uint32_t) {}

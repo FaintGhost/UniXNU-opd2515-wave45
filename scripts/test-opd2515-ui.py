@@ -1,0 +1,123 @@
+"""Run the board's gesture and USB reporting code on a host clock."""
+from pathlib import Path
+import subprocess
+import tempfile
+
+package = Path(__file__).resolve().parents[1] / 'package'
+
+
+def section(file, start, end):
+    text = (package / (file + '.cpp')).read_text()
+    pos = text.index(start)
+    return text[pos:text.index(end, pos)]
+
+
+src = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <cstdarg>
+#include <string>
+static std::string usb;
+void sm8845_usbcon_printf(const char *fmt, ...) {
+    char buf[384];
+    va_list args;
+    va_start(args,fmt);
+    vsnprintf(buf,sizeof(buf),fmt,args);
+    va_end(args);
+    usb += buf;
+}
+uint64_t nowUs=1000000, opd2515_ui_touch_abs;
+uint64_t mach_absolute_time() { return nowUs; }
+uint64_t probeNowUs() { return nowUs; }
+void absolutetime_to_nanoseconds(uint64_t t,uint64_t *ns) { *ns=t*1000; }
+unsigned enabled, native_touch_count, native_touch_hid_reports, opd2515_touch_count, gStylusActive;
+unsigned opd2515_touch_max_x=1680, opd2515_touch_max_y=2520, traceSubmissions;
+bool off;
+bool opd2515_buttons_is_screen_off() { return off; }
+bool PE_parse_boot_argn(const char *arg,unsigned *out,unsigned) {
+    assert(!strcmp(arg,"ui-test")); *out=enabled; return enabled;
+}
+void sink(void *) {}
+auto gNativeTouchSink=&sink;
+int x, y;
+void publishTouchFrame(unsigned count,const int *xs,const int *ys,const int *ids) {
+    ++native_touch_hid_reports;
+    native_touch_count=count;
+    if (count) { assert(count==1 && ids[0]==1); x=*xs; y=*ys; }
+}
+''' + section('Opd2515InputBridge','inline int normCoord','void publishTouchFrame') + section(
+    'Opd2515InputBridge','struct TestGesture','void onGoodixTouchFrame') + section(
+    'Opd2515InputBridge','void opd2515_touch_hid_tick(','void opd2515_touch_hid_print_status') + section(
+    'Opd2515InputBridge','void opd2515_touch_hid_inject_drag(','void opd2515_touch_hid_inject_move') + section(
+    'Opd2515TouchProbe','static const char *skipSpaces','static bool parseIntArg') + section(
+    'Opd2515TouchProbe','static unsigned parseTestGesture','static uint32_t gMultiStageN') + section(
+    'LegacyDisplayProbe','struct SwapEvent','extern "C" unsigned native_legacy_swap_timeline') + r'''
+using IOLock = int;
+IOLock lock;
+IOLock *IOLockAlloc(){return &lock;}
+void IOLockFree(IOLock *){}
+void IOLockLock(IOLock *){}
+void IOLockUnlock(IOLock *){}
+bool OSCompareAndSwapPtr(void *,void *value,void *volatile *p){*p=value;return true;}
+void proc_selfname(char *s,size_t){strcpy(s,"backboardd");}
+void IOLog(const char *,...){}
+void IOLogv(const char *,va_list){}
+#define __printflike(a,b)
+''' + section('Opd2515AgxAccelerator','static IOLock * agx_marks_lock','/* is name one of list') + r'''
+int main() {
+    int32_t args[5];
+    assert(parseTestGesture(" 0 2519 20 40 200",args,5)==5 && args[4]==200);
+    assert(!parseTestGesture("0 999999999999",args,2));
+    assert(!parseTestGesture("0 1 extra",args,2));
+    opd2515_touch_hid_inject_tap(1,2);
+    assert(!gesturePending);
+    enabled=1;
+    opd2515_touch_hid_inject_drag(-1,0,1,0,40);
+    opd2515_touch_hid_inject_drag(0,0,1680,2520,40);
+    opd2515_touch_hid_inject_drag(0,0,1,2,0);
+    assert(!gesturePending);
+    opd2515_touch_hid_inject_drag(0,2519,1679,0,240);
+    opd2515_touch_hid_inject_tap(10,20);
+    opd2515_touch_hid_tick(true);
+    assert(x==0 && y==32767);
+    nowUs+=120000; opd2515_touch_hid_tick(true);
+    assert(x>16300 && x<16400 && y>16300 && y<16400);
+    nowUs+=120000; opd2515_touch_hid_tick(true);
+    assert(x==32767 && y==0);
+    nowUs+=8000; opd2515_touch_hid_tick(true);
+    assert(!gesturePending && !native_touch_count && native_touch_hid_reports==4);
+    opd2515_touch_hid_inject_tap(1,2); opd2515_touch_hid_tick(true);
+    opd2515_touch_hid_tick(false);
+    assert(!native_touch_count && !gesturePending);
+    opd2515_touch_hid_inject_tap(1,2); opd2515_touch_hid_tick(true);
+    finishGesture("interrupted");
+    assert(!native_touch_count && usb.find("interrupted")!=std::string::npos);
+    usb.clear();
+    agx_mark(0x5080);
+    opd2515_ui_touch_abs=nowUs;
+    native_legacy_swap_stage(0);
+    assert(usb.empty());
+    traceSubmissions=1;
+    native_legacy_swap_stage(0);
+    agx_air_trace=2;
+    agx_mark(0x5080);
+    agx_mark(0x7ffe);
+    for(char c:std::string("T01 128000 126000 1000 60 4131 1")) agx_mark(0x7000+c);
+    agx_mark(0x7fff);
+    assert(usb.find("W2 t=1.248000s touch_us=1248000")!=std::string::npos);
+    assert(usb.find("[1.248000]: agx: backboardd mark 0x5080")!=std::string::npos);
+    assert(usb.find("report): T01 128000")!=std::string::npos);
+    nowUs+=2000001;
+    usb.clear();
+    native_legacy_swap_stage(0);
+    assert(usb.empty());
+    puts("PASS opt-in, bounds, replay, interrupt, lift, AIR and swap timebase");
+}
+'''
+with tempfile.TemporaryDirectory() as directory:
+    exe = Path(directory) / 'ui'
+    subprocess.run(['c++', '-std=c++20', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+                    '-x', 'c++', '-', '-o', exe], input=src, text=True, check=True)
+    subprocess.run([exe], check=True)

@@ -70,6 +70,8 @@ bool opd2515_dpu_set_fps(uint32_t);
 uint32_t opd2515_dpu_get_fps(void);
 void opd2515_dpu_idle_tick(uint32_t, uint32_t, int);
 extern volatile uint64_t opd2515_ui_touch_abs, opd2515_ui_hid_abs;
+void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
+static unsigned traceSubmissions;
 volatile uint64_t opd2515_ui_swap_abs, opd2515_ui_fast_swap_abs, opd2515_ui_blank_abs;
 volatile uint32_t opd2515_ui_swap_boost = 1u;
 
@@ -109,6 +111,7 @@ bool opd2515_scanout_start(void) {
     if (!directRequested() || PE_current_console(&v) || v.v_width != 1680 || v.v_height != 2520 ||
         v.v_rowBytes != 6720 || v.v_depth != 32 || !opd2515_dpu_direct_start()) return false;
     (void)opd2515_dpu_set_fps(opd2515_dpu_get_fps());
+    (void)PE_parse_boot_argn("nm-air", &traceSubmissions, sizeof(traceSubmissions));
     unsigned idle = 0;
     static unsigned started;
     if (PE_parse_boot_argn("opd-dispidle", &idle, sizeof(idle)) && idle == 1 &&
@@ -314,7 +317,16 @@ extern "C" void native_legacy_swap_stage(unsigned stage) {
     const uint64_t now=probeNowUs();
     uint32_t total=swapEventCount;
     if(stage==0) {
-        SwapEvent &e=swapEvents[total%64];e={now,0,0,total+1};swapEventCount=total+1;return;
+        SwapEvent &e=swapEvents[total%64];e={now,0,0,total+1};swapEventCount=total+1;
+        if (traceSubmissions) {
+            uint64_t touchNs = 0;
+            absolutetime_to_nanoseconds(__atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE), &touchNs);
+            const uint64_t touchUs = touchNs / 1000;
+            if (touchUs && now >= touchUs && now - touchUs <= 2000000)
+                sm8845_usbcon_printf("\r\nW%u t=%llu.%06llus touch_us=%llu\r\n", total+1,
+                                     now / 1000000ull, now % 1000000ull, (unsigned long long)touchUs);
+        }
+        return;
     }
     uint32_t first=total>64?total-64:0;
     for(uint32_t i=first;i<total;++i) {

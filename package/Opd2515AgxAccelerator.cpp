@@ -3767,6 +3767,7 @@ AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
  * line and the count were both lost (no marker came after to write the count).
  */
 static IOLock * agx_marks_lock;
+static unsigned agx_air_trace;
 static struct {
 	char proc[20];
 	char line[64];
@@ -3813,6 +3814,13 @@ agx_mark_flush(void)
 	} else if (agx_marks.kind == 3) {
 		agx_mark_say(false, "agx: %s row %u: %s\n", agx_marks.proc, agx_marks.row, agx_marks.line);
 	} else if (agx_marks.kind != 0) {
+		if (agx_air_trace == 2 && agx_marks.kind == 2 && !strcmp(agx_marks.proc, "backboardd") &&
+		    (agx_marks.line[0] == 'T' || agx_marks.line[0] == 'Q')) {
+			uint64_t ns = 0;
+			absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+			sm8845_usbcon_printf("\r\n[%llu.%06llu]: agx: backboardd text (report): %s\r\n",
+			    ns / 1000000000ull, ns / 1000ull % 1000000ull, agx_marks.line);
+		}
 		agx_mark_say(true, "agx: %s text%s: %s\n", agx_marks.proc, agx_marks.kind == 2 ? " (report)" : "", agx_marks.line);
 	}
 	agx_marks.kind = 0;
@@ -3874,6 +3882,14 @@ agx_mark(uint32_t value)
 		}
 	} else {
 		agx_mark_flush();
+		if (agx_air_trace && value >= 0x2000 && value < 0x6000 &&
+		    (!strcmp(proc, "backboardd") || !strcmp(proc, "SpringBoard") ||
+		     !strcmp(proc, "Preferences") || !strcmp(proc, "iconservicesagent"))) {
+			uint64_t ns = 0;
+			absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+			sm8845_usbcon_printf("\r\n[%llu.%06llu]: agx: %s mark %#x\r\n",
+			    ns / 1000000000ull, ns / 1000ull % 1000000ull, proc, value);
+		}
 		agx_mark_say(false, "agx: %s mark %#x%s\n", proc, value, value == 1 ? " (start)" : "");
 	}
 	if (agx_marks.kind != 0) {
@@ -4459,6 +4475,7 @@ agx_class_register(void)
 extern "C" void
 opd2515_agx_static_init(void)
 {
+	(void)PE_parse_boot_argn("nm-air", &agx_air_trace, sizeof(agx_air_trace));
 	IOLock * lock = agx_lock_get();
 	if (lock != NULL) {
 		IOLockLock(lock);
