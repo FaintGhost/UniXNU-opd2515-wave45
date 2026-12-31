@@ -32,7 +32,7 @@ uint64_t nowUs=1000000, opd2515_ui_touch_abs;
 uint64_t mach_absolute_time() { return nowUs; }
 uint64_t probeNowUs() { return nowUs; }
 void absolutetime_to_nanoseconds(uint64_t t,uint64_t *ns) { *ns=t*1000; }
-unsigned enabled, native_touch_count, native_touch_hid_reports, opd2515_touch_count, gStylusActive;
+unsigned enabled, native_touch_count, native_touch_hid_reports, opd2515_touch_count, gStylusActive, agx_air_trace;
 unsigned opd2515_touch_max_x=1680, opd2515_touch_max_y=2520, traceSubmissions;
 bool off;
 bool opd2515_buttons_is_screen_off() { return off; }
@@ -100,7 +100,12 @@ int main() {
     native_legacy_swap_stage(0);
     assert(usb.empty());
     traceSubmissions=1;
-    native_legacy_swap_stage(0);
+    recordSwapStage(0, &x);
+    recordSwapStage(0, &y);
+    opd2515_trace_latch(&y,1259000,4100,6700000,false);
+    opd2515_trace_latch(&x,1300000,0,51000000,true);
+    assert(usb.find("L3 checked_us=1259000 fence_us=4100 latch_us=6700 pending=0")!=std::string::npos);
+    assert(usb.find("L2 checked_us=1300000 fence_us=0 latch_us=51000 pending=1")!=std::string::npos);
     agx_air_trace=2;
     agx_mark(0x5080);
     agx_mark(0x7ffe);
@@ -111,7 +116,9 @@ int main() {
     assert(usb.find("report): T01 128000")!=std::string::npos);
     nowUs+=2000001;
     usb.clear();
-    native_legacy_swap_stage(0);
+    opd2515_trace_latch(&x,nowUs,0,0,false);
+    recordSwapStage(0, &y);
+    opd2515_trace_latch(&y,nowUs,0,0,false);
     assert(usb.empty());
     puts("PASS opt-in, bounds, replay, interrupt, lift, AIR and swap timebase");
 }

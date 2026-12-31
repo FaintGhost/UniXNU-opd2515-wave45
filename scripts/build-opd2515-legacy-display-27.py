@@ -351,6 +351,7 @@ unsigned native_legacy_refresh_hz(void);
 bool opd2515_scanout_start(void);
 bool opd2515_dpu_flip(uint32_t, uint32_t);
 bool opd2515_dpu_flushed(void);
+void opd2515_trace_latch(const void *, uint64_t, uint32_t, uint64_t, bool);
 void opd2515_dpu_direct_undo(void);
 int opd2515_dpu_vblank_register(void (*)(void *), void *);
 void opd2515_dpu_vblank_arm(bool);
@@ -443,6 +444,8 @@ bool opd2515_gpu_agx_up(void);
             '            gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),0,0,0,0,0,0,0,4);return true;\n'
             '        }')
     replace('const uint32_t flush=mdp[kCtlFlush/4];', 'const uint32_t flush=opd2515_dpu_flushed()?0u:3u;')
+    replace('        if(pending && !late){armLatchTimer(false);return;}', '''        if(pending && !late){armLatchTimer(false);return;}
+        opd2515_trace_latch(latchRequest,latchNow,pendingE1.fenceWaitUs,ns,pending);''')
     replace('        ++directClock;', '''        const uint64_t pitch=native_legacy_surface_stride(surface);
         if(pitch<kBootStride || pitch>16384 || memory->getLength()<pitch*2520)return -1;
         ++directClock;''')

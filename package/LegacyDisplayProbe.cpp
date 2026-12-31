@@ -311,20 +311,26 @@ void native_legacy_frame_colors_observed(const uint32_t *colors,const uint64_t *
 }
 // The life of every accepted swap, from the kernel's side: validated (the client submitted it), offered to the GPU copy (or started on the CPU),
 // and retired. Times are microseconds since boot; the last 64 are kept.
-struct SwapEvent {uint64_t submitted,offered,done;uint32_t number;};
+struct SwapEvent {
+    uint64_t submitted, offered, done;
+    uint32_t number;
+    const void *tracedRequest;
+};
 static SwapEvent swapEvents[64];static uint32_t swapEventCount;
-extern "C" void native_legacy_swap_stage(unsigned stage) {
+static void recordSwapStage(unsigned stage, const void *request) {
     const uint64_t now=probeNowUs();
     uint32_t total=swapEventCount;
     if(stage==0) {
-        SwapEvent &e=swapEvents[total%64];e={now,0,0,total+1};swapEventCount=total+1;
+        SwapEvent &e=swapEvents[total%64];e={now,0,0,total+1,nullptr};swapEventCount=total+1;
         if (traceSubmissions) {
             uint64_t touchNs = 0;
             absolutetime_to_nanoseconds(__atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE), &touchNs);
             const uint64_t touchUs = touchNs / 1000;
-            if (touchUs && now >= touchUs && now - touchUs <= 2000000)
+            if (touchUs && now >= touchUs && now - touchUs <= 2000000) {
+                e.tracedRequest = request;
                 sm8845_usbcon_printf("\r\nW%u t=%llu.%06llus touch_us=%llu\r\n", total+1,
                                      now / 1000000ull, now % 1000000ull, (unsigned long long)touchUs);
+            }
         }
         return;
     }
@@ -333,6 +339,26 @@ extern "C" void native_legacy_swap_stage(unsigned stage) {
         SwapEvent &e=swapEvents[i%64];
         if(stage==1 && !e.offered && !e.done){e.offered=now;return;}
         if(stage==2 && !e.done){e.done=now;if(!e.offered)e.offered=now;return;}
+    }
+}
+extern "C" void native_legacy_swap_stage(unsigned stage) {
+    recordSwapStage(stage, nullptr);
+}
+
+// Staged flips can overlap. Match the request that actually reached the latch check.
+extern "C" void opd2515_trace_latch(const void *request, uint64_t checked, uint32_t fenceUs,
+                                    uint64_t latchNs, bool pending) {
+    if (!traceSubmissions || !request) return;
+    const uint32_t total = swapEventCount;
+    for (uint32_t i = 0; i < 64 && i < total; ++i) {
+        SwapEvent &e = swapEvents[(total - 1 - i) % 64];
+        if (e.tracedRequest != request) continue;
+        e.tracedRequest = nullptr;
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(checked, &ns);
+        sm8845_usbcon_printf("\r\nL%u checked_us=%llu fence_us=%u latch_us=%llu pending=%u\r\n",
+                             e.number, ns / 1000ull, fenceUs, latchNs / 1000ull, pending ? 1u : 0u);
+        return;
     }
 }
 extern "C" unsigned native_legacy_swap_timeline(char *out,unsigned cap) {
@@ -383,7 +409,7 @@ extern "C" unsigned native_legacy_prepare_report(char *out,unsigned cap) {
     return at;
 }
 void native_legacy_swap_validation_observed(bool accepted,unsigned reason,const void *request,const void *surface) {
-    if(accepted)native_legacy_swap_stage(0);
+    if(accepted)recordSwapStage(0, request);
     if(accepted)native_legacy_swap_accepted_count=native_legacy_swap_accepted_count+1;
     else {native_legacy_swap_rejected_count=native_legacy_swap_rejected_count+1;recordRejectedSwap(reason,request,surface);}
     native_legacy_swap_validation_calls=native_legacy_swap_validation_calls+1;

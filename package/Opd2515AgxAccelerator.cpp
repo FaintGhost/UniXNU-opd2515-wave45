@@ -1541,6 +1541,7 @@ extern "C" void opd2515_agx_cpulock(int)
  * skeleton: the probe and Query answered, every other method refused with kIOReturnUnsupported, named once. Both only with
  * boot-arg iceagx_client=1.
  */
+static unsigned agx_air_trace;
 class AGXDeviceUserClient : public IOUserClient
 {
 	OSDeclareDefaultStructors(AGXDeviceUserClient);
@@ -1630,6 +1631,12 @@ class AGXDeviceUserClient : public IOUserClient
 		OSIncrementAtomic((volatile SInt32 *)&waits_);
 		if (ns >= 9000000) {
 			OSIncrementAtomic((volatile SInt32 *)&waitsLong_);
+			if (agx_air_trace && !strcmp(name_, "backboardd")) {
+				uint64_t endNs = 0;
+				absolutetime_to_nanoseconds(mach_absolute_time(), &endNs);
+				sm8845_usbcon_printf("\r\n[agx-wait] end_us=%llu wait_us=%llu\r\n",
+				    endNs / 1000ull, ns / 1000ull);
+			}
 		}
 	}
 public:
@@ -3767,7 +3774,6 @@ AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
  * line and the count were both lost (no marker came after to write the count).
  */
 static IOLock * agx_marks_lock;
-static unsigned agx_air_trace;
 static struct {
 	char proc[20];
 	char line[64];
