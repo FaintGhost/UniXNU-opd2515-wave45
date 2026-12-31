@@ -21,6 +21,7 @@
 #include <sys/errno.h>
 #include <string.h>
 
+#include "Opd2515FwStore.h"
 #include "Opd2515Rproc.h"
 #include "Opd2515VideoProto.h"
 #include "QcomIrisDevice.h"
@@ -582,12 +583,12 @@ static int opLoadFirmware(void *) {
                     const size_t chunk = ((s.file_size - done) > kLoadChunkBytes)
                                          ? kLoadChunkBytes : static_cast<size_t>(s.file_size - done);
                     if (opd2515_vfs_fw_read(fwH, s.file_offset + done, loadChunk, chunk) != 0) { ok = false; break; }
-                    memcpy(const_cast<uint8_t *>(carve.va) + rel + done, loadChunk, chunk);
+                    storeFwBytes(carve.va + rel + done, loadChunk, chunk);
                     done += chunk;
                 }
                 if (ok && s.memory_size > s.file_size) {
-                    memset(const_cast<uint8_t *>(carve.va) + rel + s.file_size, 0,
-                           static_cast<size_t>(s.memory_size - s.file_size));
+                    storeFwBytes(carve.va + rel + s.file_size, nullptr,
+                                 static_cast<size_t>(s.memory_size - s.file_size));
                 }
             }
             if (loadChunk) IOFreeData(loadChunk, kLoadChunkBytes);

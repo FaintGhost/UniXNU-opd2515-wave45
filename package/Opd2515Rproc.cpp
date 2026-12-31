@@ -47,6 +47,7 @@ extern "C" {
 #include "qcom/ShengGpr.h"
 #include "qcom/ShengAudioReach.h"
 #include "qcom/GeniI2c.h"
+#include "Opd2515FwStore.h"
 #include "Opd2515Rproc.h"
 #include "Opd2515HwMon.h"
 #include "Opd2515Sensors.h"
@@ -937,28 +938,6 @@ int authFwHeader(FwImg &img, uint32_t pasId, uint64_t base) {
         }
     }
     return 0;
-}
-
-// Device mappings reject DC ZVA and unaligned stores. A null source clears the BSS tail.
-static void storeFwBytes(volatile uint8_t *dst, const uint8_t *src, size_t len) {
-    while (len && (reinterpret_cast<uintptr_t>(dst) & 7u)) {
-        *dst++ = src ? *src++ : 0;
-        --len;
-    }
-    while (len >= sizeof(uint64_t)) {
-        uint64_t word = 0;
-        if (src) {
-            __builtin_memcpy(&word, src, sizeof(word));
-            src += sizeof(word);
-        }
-        *reinterpret_cast<volatile uint64_t *>(dst) = word;
-        dst += sizeof(word);
-        len -= sizeof(word);
-    }
-    while (len) {
-        *dst++ = src ? *src++ : 0;
-        --len;
-    }
 }
 
 int loadFwSegments(FwImg &img, uint64_t base, uint64_t size) {

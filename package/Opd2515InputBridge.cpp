@@ -24,6 +24,7 @@
 #include <sys/errno.h>
 #include <stdint.h>
 #include <string.h>
+#include "Opd2515MotionHid.h"
 
 extern "C" {
 // From NativeHidInput.cpp (iPadOS 27 HID digitizer + consumer button provider)
@@ -83,6 +84,8 @@ void opd2515_buttons_set_display_rotation(uint32_t rot, int dynamicVol);
 int  opd2515_sensors_get_telemetry(int32_t outAccelMmS2[3], int8_t *outOrient,
                                    uint8_t *outAlsOn, int32_t *outAlsLux,
                                    uint8_t *outHallOn, uint8_t *outHallClosed);
+uint32_t opd2515_sensors_get_motion(int32_t outAccelMmS2[3], int32_t outGyroMradS[3],
+                                    uint32_t outSamples[2], int32_t *outOrient);
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 volatile uint64_t opd2515_ui_touch_abs, opd2515_ui_hid_abs;
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
@@ -99,6 +102,10 @@ void *volatile gNativeButtonsCtx = nullptr;
 void (*volatile gNativeAccelSink)(void *, int16_t, int16_t, int16_t, int32_t) = nullptr;
 void *volatile gNativeAccelCtx = nullptr;
 volatile uint32_t gAccelInFlight = 0u;
+// motion-test-29: the sinks of the three motion devices, by opd2515_motion::Kind. None registered: the single v2 device.
+void (*volatile gNativeMotionSink[opd2515_motion::kKinds])(void *, int16_t, int16_t, int16_t, int32_t) = {};
+OSObject *gNativeMotionCtx[opd2515_motion::kKinds] = {};
+IOLock *gNativeMotionLock = nullptr; // Boot lifetime, allocated only on the split path.
 
 volatile uint32_t gStylusActive = 0;
 volatile uint32_t gPenClickMode = 0;
@@ -660,6 +667,31 @@ void native_accel_set_sink(void (*sink)(void *, int16_t, int16_t, int16_t, int32
     __atomic_store_n(&gNativeAccelSink, sink, __ATOMIC_RELEASE);
 }
 
+// All callers are in thread context. Do not wait for a workloop while
+// holding the registry lock. A stop must match the registered owner.
+int native_motion_set_sink(unsigned kind, void (*sink)(void *, int16_t, int16_t, int16_t, int32_t), void *ctx) {
+    if (kind == opd2515_motion::kNone || kind >= opd2515_motion::kKinds || !ctx) return 0;
+    IOLock *lock = __atomic_load_n(&gNativeMotionLock, __ATOMIC_ACQUIRE);
+    if (!lock) {
+        if (!sink) return 0;
+        IOLock *fresh = IOLockAlloc();
+        if (!fresh) return 0;
+        if (__atomic_compare_exchange_n(&gNativeMotionLock, &lock, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            lock = fresh;
+        else
+            IOLockFree(fresh);
+    }
+    IOLockLock(lock);
+    OSObject *owner = static_cast<OSObject *>(ctx);
+    const bool ok = sink ? !gNativeMotionCtx[kind] : owner == gNativeMotionCtx[kind];
+    if (ok) {
+        gNativeMotionCtx[kind] = sink ? owner : nullptr;
+        __atomic_store_n(&gNativeMotionSink[kind], sink, __ATOMIC_RELEASE);
+    }
+    IOLockUnlock(lock);
+    return ok ? 1 : 0;
+}
+
 // Never blank a live desktop or honor a stale timer from before the latest press.
 bool opd2515_buttons_lock_pending(uint32_t gen) {
     const uint64_t pressed = __atomic_load_n(&gLockFallbackPressAbs, __ATOMIC_ACQUIRE);
@@ -783,11 +815,57 @@ static int16_t clampI16(int32_t v) {
     return static_cast<int16_t>(v);
 }
 
+static void motionSend(uint8_t kind, int16_t x, int16_t y, int16_t z, int32_t orient) {
+    IOLock *lock = __atomic_load_n(&gNativeMotionLock, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    IOLockLock(lock);
+    auto sink = __atomic_load_n(&gNativeMotionSink[kind], __ATOMIC_ACQUIRE);
+    OSObject *owner = gNativeMotionCtx[kind];
+    if (owner) owner->retain();
+    IOLockUnlock(lock);
+    if (owner) {
+        if (sink) sink(owner, x, y, z, orient);
+        owner->release();
+    }
+}
+
+// motion-test-29. New accel and gyro samples only; the orientation every time, as its device decides about replays. The orientation
+// does not depend on accel samples, so `s6 sns fake <deg>` drives the whole path without the ADSP.
+static void motionBridgeStep(int32_t &lastOrient, uint32_t (&lastSamples)[2]) {
+    int32_t accel[3] = {0, 0, 0}, gyro[3] = {0, 0, 0}, orient = -1;
+    uint32_t samples[2] = {0u, 0u};
+    const uint32_t have = opd2515_sensors_get_motion(accel, gyro, samples, &orient);
+    if ((have & 1u) && samples[0] != lastSamples[0]) {
+        lastSamples[0] = samples[0];
+        motionSend(opd2515_motion::kAccel, opd2515_motion::accelMilliG(accel[0]),
+                   opd2515_motion::accelMilliG(accel[1]), opd2515_motion::accelMilliG(accel[2]), orient);
+    }
+    if ((have & 2u) && samples[1] != lastSamples[1]) {
+        lastSamples[1] = samples[1];
+        motionSend(opd2515_motion::kGyro, opd2515_motion::gyroMilliRad(gyro[0]),
+                   opd2515_motion::gyroMilliRad(gyro[1]), opd2515_motion::gyroMilliRad(gyro[2]), orient);
+    }
+    if (have & 4u) {
+        if (orient != lastOrient) {
+            lastOrient = orient;
+            opd2515_buttons_set_display_rotation(static_cast<uint32_t>(orient), -1);
+            sm8845_usbcon_printf("[hid-sns] bridge orient -> %d\r\n", static_cast<int>(orient));
+        }
+        motionSend(opd2515_motion::kOrient, 0, 0, 0, orient);
+    }
+}
+
 static void sensorHidBridgeThread(void *, wait_result_t) {
     int32_t lastOrient = -1;
+    uint32_t lastSamples[2] = {0u, 0u};
     for (;;) {
         if (opd2515_buttons_is_screen_off()) {
             IOSleep(500);
+            continue;
+        }
+        if (__atomic_load_n(&gNativeMotionSink[opd2515_motion::kOrient], __ATOMIC_ACQUIRE)) {
+            motionBridgeStep(lastOrient, lastSamples);
+            IOSleep(100);
             continue;
         }
         int32_t accelMmS2[3] = {0, 0, 0};

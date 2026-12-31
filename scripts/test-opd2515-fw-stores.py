@@ -1,11 +1,15 @@
-"""Check byte-exact ADSP/WPSS segment writes and the generated arm64 device stores."""
+"""Check byte-exact ADSP/WPSS/Iris segment writes and the generated arm64 device stores."""
 import re
 import subprocess
 import tempfile
 from pathlib import Path
 
-source = (Path(__file__).resolve().parents[1] / 'package/Opd2515Rproc.cpp').read_text()
-helper = source[source.index('static void storeFwBytes('):source.index('int loadFwSegments(')]
+package = Path(__file__).resolve().parents[1] / 'package'
+video = (package / 'Opd2515VideoProbe.cpp').read_text()
+assert 'storeFwBytes(carve.va + rel + done, loadChunk, chunk)' in video
+assert 'storeFwBytes(carve.va + rel + s.file_size, nullptr,' in video
+source = (package / 'Opd2515Rproc.cpp').read_text()
+helper = f'#include "{package / "Opd2515FwStore.h"}"\n'
 assert 'storeFwBytes(to + s.file_size, nullptr,' in source
 assert 'storeFwBytes(to + done, bounce, n)' in source
 with tempfile.TemporaryDirectory() as tmp:
@@ -27,7 +31,7 @@ int main() {
 '''
     subprocess.run(['g++','-x','c++','-std=c++17','-O2','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-no-pie','-','-o',exe], input=test,text=True,check=True)
     subprocess.run([exe],check=True)
-    code = '#include <stdint.h>\n#include <stddef.h>\n' + helper.replace('static void','void')
+    code = helper + 'void copy(volatile uint8_t *p, const uint8_t *s, size_t n) { storeFwBytes(p, s, n); }'
     asm = subprocess.check_output(['clang++-18','-target','arm64e-apple-ios27.0','-ffreestanding','-O2','-x','c++','-S','-o','-','-'],input=code,text=True)
     assert not re.search(r'\bdc\s+zva|\bbl\s+|\b_(bzero|memset|memcpy)',asm)
     assert re.search(r'\bstrb\s+',asm) and re.search(r'\bstr\s+x',asm)

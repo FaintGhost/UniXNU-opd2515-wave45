@@ -29,6 +29,7 @@ extern "C" void opd2515_dpu_als_backlight_pct(int pct);
 extern "C" int  opd2515_dpu_get_backlight_pct(void);
 extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason);
 extern "C" int  opd2515_buttons_is_screen_off(void);
+extern "C" void native_hid_motion_command(const char *arg) __attribute__((weak_import));
 
 static const char *const kSensorsRegVfsPaths[] = {
     "/private/var/ngpu/firmware/sensors_registry.bin",
@@ -175,12 +176,30 @@ struct SnsSlot {
     bool found;
     bool active;
     uint32_t samples;
+    uint32_t motionEpoch;
+    uint32_t motionSamples;
+    int32_t motionVector[3];
     uint32_t lastMsgId;
     int32_t lastVals[4];
     uint32_t lastValCount;
     uint32_t lastAcc;
     uint64_t lastSampleMs;
 };
+
+// One SSC writer. Keep the data used by split HID separate from the
+// unsynchronised legacy telemetry. A short event invalidates the whole vector.
+static inline void publishMotionSnapshot(SnsSlot &sl) {
+    (void)__atomic_add_fetch(&sl.motionEpoch, 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    const bool valid = sl.lastValCount >= 3u;
+    if (valid) {
+        for (unsigned v = 0; v < 3u; ++v) {
+            __atomic_store_n(&sl.motionVector[v], sl.lastVals[v], __ATOMIC_RELAXED);
+        }
+    }
+    __atomic_store_n(&sl.motionSamples, valid ? sl.samples : 0u, __ATOMIC_RELAXED);
+    (void)__atomic_add_fetch(&sl.motionEpoch, 1u, __ATOMIC_RELEASE);
+}
 
 struct SensorState {
     // GLINK channels
@@ -285,6 +304,8 @@ struct SensorState {
     bool wasAccelActiveBeforeSleep;
     bool wasDoActiveBeforeSleep;
     bool wasLightActiveBeforeSleep;
+    bool wasGyroActiveBeforeSleep;
+    bool gyroWanted;         // motion-test-29 (sns-hid2): enable the optional gyro stream only for split motion HID
 
     // A2.3 Auto-brightness (tcs3720 under-OLED pad_als / pad_wise_rgb / wise_rgb)
     opd2515_aux::AutoBrightnessState alsState;
@@ -547,6 +568,7 @@ static void handleSnsQmiData(const uint8_t *data, uint32_t len) {
         sl.lastAcc = ev.meas.accuracy;
         sl.lastValCount = ev.meas.count < 4u ? ev.meas.count : 4u;
         for (uint32_t v = 0u; v < sl.lastValCount; ++v) sl.lastVals[v] = ev.meas.milli[v];
+        if (gSns->gyroWanted && (match == kKindAccel || match == kKindGyro)) publishMotionSnapshot(sl);
 
         if (sl.samples <= 3u) {
             sm8845_usbcon_printf("[sns] %s #%u: [%d, %d, %d] acc=%u\r\n",
@@ -2007,6 +2029,11 @@ static void snsStartDefault(uint32_t hz) {
     sm8845_usbcon_printf("[sns] start(%u Hz): device_orient=%d accel=%d als=%d(%s) hall=%d\r\n",
                          gSns->snsAccelHz, okDo ? 1 : 0, okAcc ? 1 : 0, okAls ? 1 : 0,
                          alsKind >= 0 ? kKindNames[alsKind] : "none", okHall ? 1 : 0);
+    if (gSns->gyroWanted) {
+        const bool okGyro = snsSetStream(kKindGyro, true, gSns->snsAccelHz);
+        sm8845_usbcon_printf("[sns] motion-test-29 gyro found=%d stream=%d\r\n",
+                             gSns->slots[kKindGyro].found ? 1 : 0, okGyro ? 1 : 0);
+    }
 }
 
 static void snsStopAll() {
@@ -2139,6 +2166,9 @@ extern "C" void opd2515_sensors_init(void) {
     uint32_t bootAls = 0u;
     (void)PE_parse_boot_argn("opd-als", &bootAls, sizeof(bootAls));
     if (bootAls != 0u) gSns->alsState.enabled = true;
+    uint32_t hid2 = 0u;
+    (void)PE_parse_boot_argn("sns-hid2", &hid2, sizeof(hid2));
+    gSns->gyroWanted = hid2 == 1u || hid2 == 2u;
     gSns->pubOrient  = -1;
     gSns->accelOrientCommitMs = 0ULL;
     gSns->fakeOrient = -1;
@@ -2221,6 +2251,8 @@ extern "C" int opd2515_sensors_handle_s6_cmd(const char *arg) {
             __atomic_store_n(&gSns->fakeOrient, q, __ATOMIC_RELEASE);
             publishOrient(q, "fake");
         }
+    } else if (strcmp(sub, "hid") == 0 || strncmp(sub, "hid ", 4) == 0) {
+        if (&native_hid_motion_command) native_hid_motion_command(sub[3] == ' ' ? sub + 4 : nullptr);
     } else if (strcmp(sub, "als") == 0 || strncmp(sub, "als ", 4) == 0) {
         const char *m = (sub[3] == ' ') ? (sub + 4) : "status";
         while (*m == ' ') ++m;
@@ -2265,7 +2297,7 @@ extern "C" int opd2515_sensors_handle_s6_cmd(const char *arg) {
             opd2515_buttons_is_screen_off());
     } else {
         sm8845_usbcon_printf(
-            "\r\n[sns] commands: s6 sns <status|list|attach|detach|probe|start [hz]|stop|read|orient [...]|fake <...>|als <on|off|status|fake <lux>>|hall <on|off|status|fake_close|fake_open>>\r\n");
+            "\r\n[sns] commands: s6 sns <status|list|attach|detach|probe|start [hz]|stop|read|orient [...]|fake <...>|hid [ts 0|1|2|replay]|als <on|off|status|fake <lux>>|hall <on|off|status|fake_close|fake_open>>\r\n");
     }
     return 1;
 }
@@ -2293,6 +2325,8 @@ extern "C" void opd2515_sensors_set_sleep(int sleeping) {
             if (gSns->wasAccelActiveBeforeSleep) (void)snsSetStream(kKindAccel, false, 0u);
             if (gSns->wasDoActiveBeforeSleep)    (void)snsSetStream(kKindDevOrient, false, 0u);
             if (gSns->wasLightActiveBeforeSleep) (void)snsSetStream(static_cast<uint32_t>(gSns->activeAlsKind), false, 0u);
+            gSns->wasGyroActiveBeforeSleep = gSns->slots[kKindGyro].active;
+            if (gSns->wasGyroActiveBeforeSleep) (void)snsSetStream(kKindGyro, false, 0u);
             // NOTE: kKindHall stays ACTIVE during sleep so opening the magnetic cover wakes the screen!
             sm8845_usbcon_printf("[sns] sleep: paused streams (accel=%u do=%u als=%u; hall kept ACTIVE)\r\n",
                                  gSns->wasAccelActiveBeforeSleep ? 1u : 0u,
@@ -2302,6 +2336,7 @@ extern "C" void opd2515_sensors_set_sleep(int sleeping) {
     } else {
         if (__atomic_exchange_n(&gSns->sleeping, 0u, __ATOMIC_ACQ_REL) == 1u) {
             if (gSns->wasDoActiveBeforeSleep)    (void)snsSetStream(kKindDevOrient, true, 0u);
+            if (gSns->wasGyroActiveBeforeSleep) (void)snsSetStream(kKindGyro, true, gSns->snsAccelHz);
             if (gSns->wasAccelActiveBeforeSleep) (void)snsSetStream(kKindAccel, true, gSns->snsAccelHz);
             if (gSns->wasLightActiveBeforeSleep && gSns->activeAlsKind >= 0) {
                 (void)snsSetStream(static_cast<uint32_t>(gSns->activeAlsKind), true, 0u);
@@ -2429,6 +2464,33 @@ extern "C" int opd2515_sensors_get_telemetry(int32_t outAccelMmS2[3],
     if (outHallOn) *outHallOn = gSns->hallState.enabled ? 1u : 0u;
     if (outHallClosed) *outHallClosed = (gSns->hallState.initialized && gSns->hallState.closed) ? 1u : 0u;
     return 1;
+}
+
+// motion-test-29: accel (mm/s^2) and gyro (mrad/s) with their sample counters, and the debounced orientation (or `s6 sns fake`).
+// Returns bit 0 accel valid, bit 1 gyro valid, bit 2 orientation valid.
+extern "C" uint32_t opd2515_sensors_get_motion(int32_t outAccelMmS2[3], int32_t outGyroMradS[3],
+                                               uint32_t outSamples[2], int32_t *outOrient) {
+    if (!gSns || !outAccelMmS2 || !outGyroMradS || !outSamples || !outOrient) return 0u;
+    uint32_t have = 0u;
+    static constexpr uint32_t kKinds[2] = { kKindAccel, kKindGyro };
+    int32_t *const out[2] = { outAccelMmS2, outGyroMradS };
+    for (unsigned k = 0u; k < 2u; ++k) {
+        const SnsSlot &sl = gSns->slots[kKinds[k]];
+        const uint32_t before = __atomic_load_n(&sl.motionEpoch, __ATOMIC_ACQUIRE);
+        if (before & 1u) continue;
+        const uint32_t n = __atomic_load_n(&sl.motionSamples, __ATOMIC_RELAXED);
+        if (!n) continue;
+        int32_t vector[3];
+        for (unsigned v = 0u; v < 3u; ++v) vector[v] = __atomic_load_n(&sl.motionVector[v], __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (before != __atomic_load_n(&sl.motionEpoch, __ATOMIC_RELAXED)) continue;
+        for (unsigned v = 0u; v < 3u; ++v) out[k][v] = vector[v];
+        outSamples[k] = n;
+        have |= 1u << k;
+    }
+    const int32_t o = __atomic_load_n(&gSns->pubOrient, __ATOMIC_ACQUIRE);
+    if (o >= 0 && o <= 3) { *outOrient = o; have |= 4u; }
+    return have;
 }
 
 extern "C" int opd2515_sensors_set_als_enable(int enable) {

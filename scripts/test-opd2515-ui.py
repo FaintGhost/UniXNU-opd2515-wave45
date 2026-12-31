@@ -19,6 +19,7 @@ src = r'''
 #include <cstring>
 #include <cstdarg>
 #include <string>
+#include "Opd2515MotionHid.h"
 static std::string usb;
 void sm8845_usbcon_printf(const char *fmt, ...) {
     char buf[384];
@@ -67,6 +68,20 @@ void IOLogv(const char *,va_list){}
 #define __printflike(a,b)
 ''' + section('Opd2515AgxAccelerator','static IOLock * agx_marks_lock','/* is name one of list') + r'''
 int main() {
+    using namespace opd2515_motion;
+    unsigned char motion[kOrientReportBytes];
+    const uint8_t flags[] = {2, 16, 4, 8};
+    for (int rotation = 0; rotation < 4; ++rotation) {
+        packOrient(rotation, 0x0807060504030201ULL, motion);
+        assert(motion[0] == 5 && motion[1] == flags[rotation]);
+        for (unsigned i = 0; i < 8; ++i) assert(motion[i + 2] == i + 1);
+    }
+    packOrient(-1, 0, motion);
+    assert(motion[1] == 0);
+    packVector(kAccel, 0, accelMilliG(9806), 0, motion);
+    assert(motion[0] == 4 && motion[3] == 0x18 && motion[4] == 0xfc);
+    packVector(kGyro, gyroMilliRad(40000), 0, 0, motion);
+    assert(motion[0] == 6 && motion[1] == 0xff && motion[2] == 0x7f);
     int32_t args[5];
     assert(parseTestGesture(" 0 2519 20 40 200",args,5)==5 && args[4]==200);
     assert(!parseTestGesture("0 999999999999",args,2));
@@ -120,11 +135,11 @@ int main() {
     recordSwapStage(0, &y);
     opd2515_trace_latch(&y,nowUs,0,0,false);
     assert(usb.empty());
-    puts("PASS opt-in, bounds, replay, interrupt, lift, AIR and swap timebase");
+    puts("PASS motion reports, opt-in, bounds, replay, interrupt, lift, AIR and swap timebase");
 }
 '''
 with tempfile.TemporaryDirectory() as directory:
     exe = Path(directory) / 'ui'
     subprocess.run(['c++', '-std=c++20', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
-                    '-x', 'c++', '-', '-o', exe], input=src, text=True, check=True)
+                    '-I', package, '-x', 'c++', '-', '-o', exe], input=src, text=True, check=True)
     subprocess.run([exe], check=True)
