@@ -46,6 +46,7 @@ extern "C" {
 #include "qcom/QcomSmp2p.h"
 #include "qcom/ShengGpr.h"
 #include "qcom/ShengAudioReach.h"
+#include "ShengAudioAbi.h"
 #include "qcom/GeniI2c.h"
 #include "Opd2515FwStore.h"
 #include "Opd2515Rproc.h"
@@ -70,6 +71,7 @@ void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 void opd2515_thermal_power_init(void);
 void opd2515_boot_guard_init(void);
 void opd2515_audio_set_sink(void (*fn)(const int16_t *frames, uint32_t count));
+const ShengAudioDiag *sheng_audio_diag(void);
 void opd2515_audio_set_dp_sink(void (*fn)(const int16_t *frames, uint32_t count));
 int  opd2515_audio_dp_is_running(void);
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
@@ -2708,6 +2710,14 @@ void runAudioStatus() {
         (unsigned long long)__atomic_load_n(&gAud.sinkFrames, __ATOMIC_RELAXED),
         (unsigned long long)__atomic_load_n(&gAud.sinkOverruns, __ATOMIC_RELAXED),
         wr - rd, __atomic_load_n(&gAud.beepFramesLeft, __ATOMIC_ACQUIRE));
+    if (const ShengAudioDiag *diag = sheng_audio_diag()) {
+        sm8845_usbcon_printf(
+            "[rproc] audio: clock=%u rc=%d writes=%u frames=%u peak=%u vol=%u rt=%d "
+            "period=%u computation=%u skew=%d..%d\r\n",
+            diag->host_clock, diag->host_clock_result, diag->writes, diag->frames_total,
+            diag->mix_peak, diag->volume_milli, diag->io_tc, diag->io_period,
+            diag->io_computation, diag->skew_min, diag->skew_max);
+    }
 }
 
 // ---- A6.2 DisplayPort Audio (DISPLAY_PORT-RX-0) Graph Lifecycle on ADSP (no PRM clocks!) ----

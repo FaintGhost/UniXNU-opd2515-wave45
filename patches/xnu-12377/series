@@ -14,6 +14,7 @@ opd2515-vm-align-16k-user-va.patch
 opd2515-user-pmap-47bit-t0sz.patch
 opd2515-darwin26-4k-dyld-pager-and-abi.patch
 opd2515-ipados27-runtime.patch
+opd2515-media-timebase.patch
 opd2515-dwc3-usbcon.patch
 opd2515-verbose-text-console.patch
 opd2515-early-panic-backtrace.patch

@@ -34,6 +34,13 @@ static IOReturn setHostClock(task_t task, uint64_t address) {
     native_audio_clock[3] = 0;
     native_audio_clock[0] = 1;
     if ((address & 7) || address < 0x180000000ULL || address >= 0x400000000ULL) return kIOReturnBadArgument;
+    mach_timebase_info_data_t tb;
+    clock_timebase_info(&tb);
+    const uint64_t hz = 1000000000ULL * tb.denom / tb.numer;
+    if (hz == 24000000ULL) {
+        native_audio_clock[0] = 0;
+        return kIOReturnSuccess;
+    }
     IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(address, 8, kIODirectionOut, task);
     if (!memory) return kIOReturnNoMemory;
     native_audio_clock[0] = 2;
@@ -49,10 +56,7 @@ static IOReturn setHostClock(task_t task, uint64_t address) {
     if (pa) {
         native_audio_clock[0] = 4;
         volatile uint64_t *value = reinterpret_cast<volatile uint64_t *>(phystokv(pa));
-        mach_timebase_info_data_t tb;
-        clock_timebase_info(&tb);
         // The timer frequency as a double, built from the integer (no floating point here).
-        const uint64_t hz = 1000000000ULL * tb.denom / tb.numer;
         const unsigned top = 63 - (unsigned)__builtin_clzll(hz);
         const uint64_t bits = (uint64_t)(1023 + top) << 52 | ((hz << (52 - top)) & ((1ULL << 52) - 1));
         r = kIOReturnUnsupported;

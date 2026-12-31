@@ -1657,8 +1657,9 @@ int decoderCommand(Session *s, uint32_t command) {
 
 __attribute__((noinline)) void answerFinish(Session *s) {
     if (!s->finishWanted) return;
-    // Every given frame fed and some still inside the codec: drain it (once per dfin).
-    if (s->pendingFrames && !s->draining && s->inputHead == s->inputTail && mach_absolute_time() < s->finishDeadline) {
+    // A short clip can finish before the first source change starts CAPTURE.
+    if (s->pendingFrames && s->captureStreaming && !s->draining &&
+        s->inputHead == s->inputTail && mach_absolute_time() < s->finishDeadline) {
         s->draining = true;
         IOLockUnlock(s->lock);
         const int r = decoderCommand(s, DecCmdStop);

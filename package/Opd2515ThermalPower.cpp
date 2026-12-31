@@ -2635,6 +2635,11 @@ extern "C" void opd2515_thermal_power_init(void) {
     (void)PE_parse_boot_argn("opd-release", &rel, sizeof(rel));
     if (rel != 0u && s7 == 0u) s7 = 2u;
     if (s7 != 0u) {
+        uint32_t saver = 0u;
+        if (PE_parse_boot_argn("opd-saver", &saver, sizeof(saver)) && saver == 1u) {
+            opd2515_power_mode_set(kPowerSaver);
+            gGov.turboOn = 0u;
+        }
         __atomic_store_n(&gStage7BootLevel, s7, __ATOMIC_RELEASE);
         thread_t th = nullptr;
         if (kernel_thread_start(stage7AutoEnableThread, nullptr, &th) == KERN_SUCCESS) thread_deallocate(th);
