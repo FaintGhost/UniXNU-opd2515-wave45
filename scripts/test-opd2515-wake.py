@@ -58,14 +58,16 @@ auto gNativeButtonsSink=&report;
 #define publish(...) ((void)0)
 #define gService true
 #define kIOReturnSuccess 0
-''' + section(bridge, 'struct VolumeKey {', 'void spmiButtonPollThread(') + section(bl, 'int gSteadyPct =', 'constexpr uint32_t kCurve') + r'''
+''' + section(bridge, 'struct ButtonKey {', 'void spmiButtonPollThread(') + section(bl, 'int gSteadyPct =', 'constexpr uint32_t kCurve') + r'''
 int brightness(int pct) {
     const uint64_t now=nowMs;
     IOLockLock(gLock);
 ''' + section(bl, '        bool enterWork = false;', '\n    }\n};') + r'''
 }
 ''' + section(bridge, 'bool opd2515_buttons_lock_pending(uint32_t gen) {', 'int opd2515_buttons_is_screen_off(void) {') + section(bl, 'extern "C" void opd2515_backlight_request_lock_fade(', 'extern "C" uint32_t opd2515_backlight27_requests') + section(bridge,'void lockFallbackWork(thread_call_param_t, thread_call_param_t param1) {','void audioSleepDelayWork(') + r'''
-void key(uint32_t mask) {
+void key(uint32_t mask, uint64_t age=0) {
+    ButtonKey power;
+    power.since = nowMs - age;
     static uint32_t prevMask,prevSentMask,pwrLogCount,sendTargetMask,sendRetryCnt,sendErrLogCnt;
     static uint64_t sendBackoffUntil;
     constexpr uint64_t sendBackoffTicks=250;
@@ -92,7 +94,7 @@ void opd2515_buttons_set_screen_off(int off,const char *) {
 }
 void drain() { while(queued) {queued=false; screenTransitionWork(nullptr,nullptr);} }
 int main() {
-    VolumeKey volume;
+    ButtonKey volume;
     for (int ms=0;ms<32;ms+=8) assert(!volume.sample(true,true,ms,32));
     assert(!volume.sample(true,false,32,32));
     assert(!volume.sample(true,true,48,32));
@@ -101,10 +103,26 @@ int main() {
     assert(volume.sample(true,true,120,32));
     assert(volume.sample(false,false,128,32));
     assert(!volume.sample(true,false,136,32));
+    ButtonKey power;
+    auto samplePower = [&](bool valid, bool down) {
+        bool held = power.sample(valid, down, nowMs, opd2515_buttons_is_screen_off() ? 0 : 16);
+        key(held ? 2u : 0u, nowMs - power.since);
+    };
+    samplePower(true,true); nowMs+=9; samplePower(true,false);
+    nowMs+=50; samplePower(true,false);
+    assert(edges==0 && !pendingTimer);
+    samplePower(true,true); nowMs+=9; samplePower(false,true);
+    nowMs+=8; samplePower(true,true); nowMs+=8; samplePower(true,true);
+    assert(edges==0);
+    nowMs+=8; samplePower(true,true); assert(edges==1 && reports[0]==2);
+    nowMs+=584; samplePower(true,false);
+    assert(edges==2 && reports[1]==0 && !pendingTimer); // physical hold was 600 ms
+    edges=0;
     gSteadyPct=39;
     brightness(0); drain();
     assert(slept==1 && level==0);
-    press();
+    samplePower(true,true); assert(edges==1 && reports[0]==2);
+    nowMs+=71; samplePower(true,false);
     drain();
     assert(woke==1 && level==390 && edges==2);
     assert(!pendingTimer && reports[0]==2 && reports[1]==0);
@@ -148,7 +166,7 @@ int main() {
     key(0); assert(attempts==5 && edges==1);
     nowMs+=250; key(0); key(0);
     assert(attempts==6 && edges==2 && reports[1]==0);
-    puts("PASS volume confirmation and failed reads, asynchronous wake, 40 fade interruptions, 45ms hold, double tap, chord, long press, release retry and blank-only fallback");
+    puts("PASS 9ms false lock rejection, immediate dark wake, volume confirmation and failed reads, asynchronous wake, 40 fade interruptions, 45ms hold, double tap, chord, long press, release retry and blank-only fallback");
 }
 '''
 with tempfile.TemporaryDirectory() as tmp:

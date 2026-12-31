@@ -333,8 +333,8 @@ bool spmiObsRead8(volatile uint8_t *obs, uint32_t apid, uint8_t reg, uint8_t &ou
     return false;
 }
 
-// Confirm only new volume presses. Never delay a release or manufacture a press from a failed read.
-struct VolumeKey {
+// Confirm new presses only. Invalid reads cancel confirmation but never release a held key.
+struct ButtonKey {
     uint64_t since = 0;
     bool pending = false;
     bool held = false;
@@ -348,7 +348,8 @@ struct VolumeKey {
             if (!pending) {
                 pending = true;
                 since = now;
-            } else if (now - since >= confirmTicks) {
+            }
+            if (now - since >= confirmTicks) {
                 held = true;
                 pending = false;
             }
@@ -419,8 +420,9 @@ void spmiButtonPollThread(void *, wait_result_t) {
         opd2515_pmic_irq_init(volDnApid >= 0 ? volDnMap : 0u, keyIrqWakeCb);
     }
 
-    VolumeKey volUp, volDown;
-    uint64_t volConfirmTicks = 0;
+    ButtonKey power, volUp, volDown;
+    uint64_t powerConfirmTicks = 0, volConfirmTicks = 0;
+    nanoseconds_to_absolutetime(16000000ULL, &powerConfirmTicks);
     nanoseconds_to_absolutetime(32000000ULL, &volConfirmTicks);
     uint32_t prevRawMask = 0;
     uint32_t prevMask = 0;
@@ -457,7 +459,14 @@ void spmiButtonPollThread(void *, wait_result_t) {
         }
         const uint64_t sampleTime = mach_absolute_time();
         const uint32_t prevVolume = (volUp.held ? 4u : 0u) | (volDown.held ? 8u : 0u);
-        uint32_t mask = rawMask & 2u;
+        // A single 9 ms PON sample was stretched into a 45 ms HID lock. Keep wake immediate.
+        const bool wakeByPower = __atomic_exchange_n(&gWakeByPower, 0u, __ATOMIC_ACQ_REL) != 0u;
+        const bool waking = wakeByPower || opd2515_buttons_is_screen_off() != 0;
+        uint32_t mask = power.sample(ponValid, rawMask & 2u, sampleTime, waking ? 0 : powerConfirmTicks) ? 2u : 0u;
+        if ((prevRawMask ^ rawMask) & 2u) {
+            sm8845_usbcon_printf("[btn] power raw=%u stable=%u tick=%llu\r\n",
+                                 (rawMask >> 1) & 1u, mask >> 1, static_cast<unsigned long long>(sampleTime));
+        }
         if (volUp.sample(ponValid, rawMask & 4u, sampleTime, volConfirmTicks)) mask |= 4u;
         if (volDown.sample(gpioValid, rawMask & 8u, sampleTime, volConfirmTicks)) mask |= 8u;
         const uint32_t swap = __atomic_load_n(&gSwapVol, __ATOMIC_ACQUIRE);
@@ -471,7 +480,7 @@ void spmiButtonPollThread(void *, wait_result_t) {
             const uint32_t vd = (mask >> 3) & 1u;
             mask = (mask & ~0xcu) | (vd << 2) | (vu << 3);
         }
-        if (__atomic_exchange_n(&gWakeByPower, 0u, __ATOMIC_ACQ_REL) != 0u) {
+        if (wakeByPower) {
             suppressReleaseToggle = (mask & 2u) != 0u;
             if (gAsyncWakeCall) thread_call_enter(gAsyncWakeCall);
             else applyScreenOffState(false, "wake");
@@ -493,7 +502,7 @@ void spmiButtonPollThread(void *, wait_result_t) {
                 }
                 IOSleep(10u);
             }
-            pressedAt = now;
+            pressedAt = power.since;
             minPowerHoldUntil = now + minPowerHoldTicks;
             longPress = false;
             hadChord = (mask & 0xcu) != 0u;
