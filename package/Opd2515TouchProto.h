@@ -427,6 +427,28 @@ struct GoodixHbpHeader {
     bool               hasReset;
 };
 
+// The reported 258-count unintentional wake overlaps real taps. Confirm a nearby peak on a fresh frame.
+struct TapWake {
+    uint64_t lastMs = 0;
+    int32_t row = 0, col = 0;
+
+    bool confirm(int32_t delta, uint32_t index, uint32_t cols, int32_t sign, int32_t threshold, uint64_t ms) {
+        const int32_t signal = sign > 0 ? delta : -delta;
+        if (signal < threshold || signal >= 6000) {
+            lastMs = 0;
+            return false;
+        }
+        const int32_t r = static_cast<int32_t>(index / cols);
+        const int32_t c = static_cast<int32_t>(index % cols);
+        const bool near = r >= row - 1 && r <= row + 1 && c >= col - 1 && c <= col + 1;
+        const bool wake = lastMs && ms > lastMs && ms - lastMs <= 75 && near;
+        lastMs = wake ? 0 : ms;
+        row = r;
+        col = c;
+        return wake;
+    }
+};
+
 // 14-byte header: the frame's number @[4..5] above the sum @[12..13].
 inline uint32_t legacyFrameTag(const uint8_t *hdr) {
     return static_cast<uint32_t>(hdr[12]) | static_cast<uint32_t>(hdr[13]) << 8u |

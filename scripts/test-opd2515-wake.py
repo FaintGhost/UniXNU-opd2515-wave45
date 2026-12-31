@@ -17,6 +17,7 @@ src = r'''
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include "Opd2515TouchProto.h"
 using thread_call_param_t = void *;
 volatile uint32_t native_legacy_panel_off;
 uint64_t nowMs=1, opd2515_ui_hid_abs, opd2515_ui_blank_abs;
@@ -94,6 +95,19 @@ void opd2515_buttons_set_screen_off(int off,const char *) {
 }
 void drain() { while(queued) {queued=false; screenTransitionWork(nullptr,nullptr);} }
 int main() {
+    opd2515_touch::TapWake tap;
+    assert(!tap.confirm(-258,47,48,-1,120,3000));
+    assert(!tap.confirm(0,47,48,-1,120,3020));
+    assert(!tap.confirm(258,47,48,-1,120,3040));
+    assert(!tap.confirm(258,47,48,-1,120,3060));
+    assert(!tap.confirm(-258,47,48,-1,120,3080));
+    assert(!tap.confirm(-258,48,48,-1,120,3100)); // row wrap
+    assert(!tap.confirm(-258,48,48,-1,120,3200)); // stale
+    assert(tap.confirm(-120,97,48,-1,120,3220));
+    assert(!tap.confirm(-6000,48,48,-1,120,3240));
+    assert(!tap.confirm(255,48,32,1,120,65000));
+    assert(tap.confirm(203,80,32,1,120,65042));
+    puts("PASS signed tap confirmation, isolated peak, row wrap, timeout and both poll rates");
     ButtonKey volume;
     for (int ms=0;ms<32;ms+=8) assert(!volume.sample(true,true,ms,32));
     assert(!volume.sample(true,false,32,32));
@@ -172,5 +186,5 @@ int main() {
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / 'wake'
     subprocess.run(['c++', '-x', 'c++', '-std=c++20', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-o', exe, '-'], input=src, text=True, check=True)
+                    '-fsanitize=address,undefined', '-I', package, '-o', exe, '-'], input=src, text=True, check=True)
     subprocess.run([exe], check=True)
