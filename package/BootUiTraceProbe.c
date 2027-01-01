@@ -95,7 +95,41 @@ char boot_ui_trace_rows[BT_ROWS][120],boot_ui_trace_label[120];
 unsigned boot_ui_trace_ready,boot_ui_trace_groups,boot_ui_trace_threads,boot_ui_trace_pages;
 volatile unsigned boot_ui_trace_phase,boot_ui_trace_index;
 
+// Only a sustained ownerless thread_switch loop in locationd qualifies. Release
+// on a changed call site or a missed sample. The deadline also covers a stalled sampler.
+extern uint64_t opd2515_loc_wait_tid, opd2515_loc_wait_until;
+extern uint32_t opd2515_loc_wait_count;
+static unsigned loc_backoff;
+
+static void update_location_wait(void) {
+ static uint64_t candidate_tid, candidate_caller, candidate_until;
+ const struct bt_hotrow *trap=&trap_draft[3][0];
+ const uint64_t tid=trap->tid, caller=trap->frames[0];
+ bool match=tid && caller && !strcmp(draft_names[3],"locationd") &&
+            (int64_t)trap->trap==-61 && trap->args[0]==0 && trap->args[1]==4;
+ bool same=match && tid==candidate_tid && caller==candidate_caller && mach_absolute_time()<candidate_until;
+ bool hot=false;
+ for(unsigned i=0;i<BT_CPU;++i) {
+  const struct bt_hotrow *row=&cpu_draft[3][i];
+  if(row->tid==tid && row->cpu>=900)hot=true;
+ }
+ uint64_t active=__atomic_load_n(&opd2515_loc_wait_tid,__ATOMIC_RELAXED);
+ bool armed=same && (hot || tid==active);
+ if(match && (hot || armed))clock_interval_to_deadline(3000,NSEC_PER_MSEC,&candidate_until);
+ if(armed)__atomic_store_n(&opd2515_loc_wait_until,candidate_until,__ATOMIC_RELAXED);
+ __atomic_store_n(&opd2515_loc_wait_tid,armed?tid:0,__ATOMIC_RELEASE);
+ candidate_tid=match && (hot || armed)?tid:0;
+ candidate_caller=caller;
+}
+
 void boot_ui_trace_begin(void) {
+ static bool configured;
+ if(!configured) {
+  unsigned test=0;
+  if(PE_parse_boot_argn("ui-test",&test,sizeof(test)) && test==1)
+   PE_parse_boot_argn("loc-backoff",&loc_backoff,sizeof(loc_backoff));
+  configured=true;
+ }
  memset(draft_main,0,sizeof(draft_main));memset(hot_draft,0,sizeof(hot_draft));memset(trap_draft,0,sizeof(trap_draft));memset(cpu_draft,0,sizeof(cpu_draft));
  memset(&draft,0,sizeof(draft));memset(draft_pid,0,sizeof(draft_pid));
  memset(draft_slide,0,sizeof(draft_slide));memset(draft_names,0,sizeof(draft_names));
@@ -227,6 +261,7 @@ void boot_ui_trace_task(task_t task,unsigned index,int pid,const char *name,unsi
  vm_map_deallocate(map);boot_ui_trace_phase=1;
 }
 void boot_ui_trace_publish(void) {
+ if(loc_backoff==1)update_location_wait();
  if(!__atomic_exchange_n(&trace_lock,1,__ATOMIC_ACQUIRE)) {
   published=draft;memcpy(published_main,draft_main,sizeof(draft_main));memcpy(hot_published,hot_draft,sizeof(hot_draft));memcpy(trap_published,trap_draft,sizeof(trap_draft));memcpy(cpu_published,cpu_draft,sizeof(cpu_draft));memcpy(published_pid,draft_pid,sizeof(draft_pid));
   memcpy(published_slide,draft_slide,sizeof(draft_slide));memcpy(published_names,draft_names,sizeof(draft_names));
@@ -741,6 +776,9 @@ unsigned boot_stuck_rows(char rows[][120],unsigned max) {
            &opd2515_buttons_is_screen_off?opd2515_buttons_is_screen_off():-1,perf,prime,(unsigned)pressure);
   for(unsigned i=0;i<3 && ui_top[i].delta;++i)
    snprintf(rows[n++],120,"LOAD p%d %.19s %ums",ui_top[i].pid,ui_top[i].name,cs_us(ui_top[i].delta)/1000);
+  if(loc_backoff==1 && n<max)
+   snprintf(rows[n++],120,"LOCWAIT tid=%llx hits=%u",__atomic_load_n(&opd2515_loc_wait_tid,__ATOMIC_ACQUIRE),
+            __atomic_load_n(&opd2515_loc_wait_count,__ATOMIC_RELAXED));
  }
  // Threads in a VM wait first: they carry the object rows.
  for(unsigned pass=0;pass<2;++pass)for(unsigned i=0;i<stuck_published_count;++i) {

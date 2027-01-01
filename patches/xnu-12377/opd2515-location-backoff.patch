@@ -1,0 +1,32 @@
+OPD2515 iPadOS test profile: let the UI sampler pace an observed locationd spin.
+Use the existing interruptible OS-lock wait for ownerless retries only.
+diff --git a/osfmk/kern/syscall_subr.c b/osfmk/kern/syscall_subr.c
+--- a/osfmk/kern/syscall_subr.c
++++ b/osfmk/kern/syscall_subr.c
+@@ -192,4 +192,12 @@
+ }
+
++/* The single process sampler arms this for one thread and renews it every 2s. */
++extern uint64_t opd2515_loc_wait_tid;
++extern uint64_t opd2515_loc_wait_until;
++extern uint32_t opd2515_loc_wait_count;
++uint64_t opd2515_loc_wait_tid;
++uint64_t opd2515_loc_wait_until;
++uint32_t opd2515_loc_wait_count;
++
+ /*
+  *	thread_switch:
+@@ -212,4 +220,13 @@ thread_switch(
+ 	port_intrans_options_t        ptt_options = PORT_INTRANS_THREAD_NOT_CURRENT_THREAD;
+
++	if (option == SWITCH_OPTION_OSLOCK_DEPRESS && thread_name == MACH_PORT_NULL &&
++	    os_atomic_load(&opd2515_loc_wait_tid, acquire) == thread_tid(self) &&
++	    mach_absolute_time() < os_atomic_load(&opd2515_loc_wait_until, relaxed)) {
++		/* Request a 1 ms wait instead of spinning until the next scheduling decision. */
++		option = SWITCH_OPTION_OSLOCK_WAIT;
++		option_time = 1;
++		os_atomic_inc(&opd2515_loc_wait_count, relaxed);
++	}
++
+ 	/*
+ 	 *	Validate and process option.

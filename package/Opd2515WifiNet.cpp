@@ -16,6 +16,7 @@
 #include <IOKit/IOService.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
+#include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/kern_event.h>
 #include <sys/socket.h>
@@ -1334,12 +1335,16 @@ extern "C" void opd2515_wifi_net_dump_stats(void) {
             ifnet_free_address_list(addrs);
         }
     }
+    const bool dhcpMatch = hasBsdIp && !memcmp(bsdIp, gNet.dhcpIp, sizeof(bsdIp));
+    unsigned test = 0;
+    if (dhcpMatch && PE_parse_boot_argn("ui-test", &test, sizeof(test)) && test == 1u)
+        sm8845_usbcon_printf("[wifi-net] lease=%u.%u.%u.%u\r\n", bsdIp[0], bsdIp[1], bsdIp[2], bsdIp[3]);
     sm8845_usbcon_printf(
         "[wifi-net] stats: pwr=%u sup=%u flags=0x%x rxDeliv=%u rxErr=%u txDeliv=%u txErr=%u arp=%u dhcp=%u icmp=%u ipv4=%u dhcp_match=%u\r\n",
         gNet.power ? 1u : 0u, gNet.linkSuppressed ? 1u : 0u, flags,
         gNet.rxDelivered, gNet.rxErrors, gNet.txDelivered, gNet.txErrors,
         gNet.arpLogCnt, gNet.dhcpLogCnt, gNet.icmpLogCnt,
-        hasBsdIp ? 1u : 0u, hasBsdIp && !memcmp(bsdIp, gNet.dhcpIp, sizeof(bsdIp)) ? 1u : 0u);
+        hasBsdIp ? 1u : 0u, dhcpMatch ? 1u : 0u);
 }
 
 extern "C" bool opd2515_wifi_net_is_attached(void) {

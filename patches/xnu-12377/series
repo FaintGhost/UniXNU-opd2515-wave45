@@ -34,6 +34,7 @@ opd2515-gpupool-device-pager-close.patch
 opd2515-usb-host-pm.patch
 0033-opd2515-arm64-amp-edge-scheduler.patch
 0060-opd2515-busy-threads-to-prime.patch
+opd2515-location-backoff.patch
 0040-opd2515-necp-standalone-signing-identifier.patch
 macos-vmm-present-proc-filter.patch
 0041-opd2515-vmm-hide-1024-and-space-escape.patch
