@@ -262,7 +262,7 @@ void native_hid_input_probe(void) {
                     unsigned hid2=0;
                     PE_parse_boot_argn("sns-hid2",&hid2,sizeof(hid2));
                     if(started && (hid2==1u || hid2==2u)) {
-                        // Independent interfaces: accel {0xff00,3}, gyro {0xff00,9}, orientation {0x20,0x8a}.
+                        // Independent sensor interfaces. The event driver publishes the SPU usage pairs.
                         unsigned up=0;
                         IOService *startedMotion[4]={};
                         for(unsigned kind=1;kind<=3;++kind) {

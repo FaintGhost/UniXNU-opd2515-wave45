@@ -645,10 +645,38 @@ static void stuck_task(task_t task,int pid,const char *name,unsigned kind) {
  }
  task_unlock(task);
 }
+// Reuse the existing five-second process walk, including when UI stack sampling is idle.
+struct ui_cpu_sample { uint64_t time; int pid; unsigned pass; };
+static struct ui_cpu_sample *ui_cpu_samples;
+static unsigned ui_cpu_pass,ui_cpu_elapsed;
+static struct { uint64_t delta; int pid; char name[20]; } ui_top[3];
+static void sample_ui_cpu(int pid,const char *name,uint64_t ticks) {
+ if(!ui_cpu_samples || pid<=0)return;
+ struct ui_cpu_sample *sample=&ui_cpu_samples[(unsigned)pid%CS_PREV];
+ const bool known=sample->pid==pid && sample->pass+1==ui_cpu_pass && ticks>=sample->time;
+ const uint64_t delta=known?ticks-sample->time:0;
+ *sample=(struct ui_cpu_sample){ticks,pid,ui_cpu_pass};
+ for(unsigned i=0;i<3;++i) {
+  if(delta<=ui_top[i].delta)continue;
+  for(unsigned j=2;j>i;--j)ui_top[j]=ui_top[j-1];
+  ui_top[i].delta=delta;
+  ui_top[i].pid=pid;
+  strlcpy(ui_top[i].name,name,sizeof(ui_top[i].name));
+  break;
+ }
+}
 static int stuck_one(proc_t p,void *arg) {
  (void)arg;
  task_t task=proc_task(p);
- if(task && task!=kernel_task)stuck_task(task,proc_pid(p),proc_best_name(p),0);
+ if(task && task!=kernel_task) {
+  const int pid=proc_pid(p);
+  const char *name=proc_best_name(p);
+  if(ui_cpu_samples) {
+   const struct recount_times_mach t=recount_task_times(task);
+   sample_ui_cpu(pid,name,t.rtm_user+t.rtm_system);
+  }
+  stuck_task(task,pid,name,0);
+ }
  return 0;   // PROC_RETURNED
 }
 void boot_stuck_scan(unsigned seconds) {
@@ -659,6 +687,17 @@ void boot_stuck_scan(unsigned seconds) {
   if(!both)return;
   memset(both,0,2*BT_STUCK*sizeof(struct bt_stuck));stuck_published=both+BT_STUCK;stuck_draft=both;
  }
+ if(!last) {
+  unsigned test=0;
+  if(PE_parse_boot_argn("ui-test",&test,sizeof(test)) && test==1) {
+   const size_t bytes=sizeof(*ui_cpu_samples)*CS_PREV;
+   ui_cpu_samples=IOMallocAligned(bytes,4096);
+   if(ui_cpu_samples)memset(ui_cpu_samples,0,bytes);
+  }
+ }
+ ++ui_cpu_pass;
+ ui_cpu_elapsed=seconds-last;
+ memset(ui_top,0,sizeof(ui_top));
  last=seconds;stuck_clock=seconds;stuck_draft_count=0;stuck_total=0;
  proc_iterate((1U<<0)|(1U<<2),stuck_one,NULL,NULL,NULL);
  stuck_task(kernel_task,0,"kernel_task",1);
@@ -688,10 +727,21 @@ static unsigned stuck_frames(char *row,int at,const uint64_t *frames,unsigned fr
  }
  return k;
 }
+extern int opd2515_buttons_is_screen_off(void) __attribute__((weak_import));
+extern void opd2515_thermal_get_cpu_state(uint32_t *,uint32_t *,uint8_t *,uint8_t *,uint32_t *) __attribute__((weak_import));
 unsigned boot_stuck_rows(char rows[][120],unsigned max) {
  unsigned n=0,shown=0;
  if(!max)return 0;
  ++n;   // the first row is written last, with the count of threads the rows had room for
+ if(ui_cpu_samples && ui_cpu_pass>1 && n+4<=max) {
+  uint32_t perf=0,prime=0;
+  uint8_t pressure=0;
+  if(&opd2515_thermal_get_cpu_state)opd2515_thermal_get_cpu_state(&perf,&prime,NULL,&pressure,NULL);
+  snprintf(rows[n++],120,"LOAD pass=%u span=%u off=%d mhz=%u/%u pressure=%u",ui_cpu_pass,ui_cpu_elapsed,
+           &opd2515_buttons_is_screen_off?opd2515_buttons_is_screen_off():-1,perf,prime,(unsigned)pressure);
+  for(unsigned i=0;i<3 && ui_top[i].delta;++i)
+   snprintf(rows[n++],120,"LOAD p%d %.19s %ums",ui_top[i].pid,ui_top[i].name,cs_us(ui_top[i].delta)/1000);
+ }
  // Threads in a VM wait first: they carry the object rows.
  for(unsigned pass=0;pass<2;++pass)for(unsigned i=0;i<stuck_published_count;++i) {
   const struct bt_stuck *r=&stuck_published[i];

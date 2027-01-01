@@ -351,15 +351,10 @@ bool lookupSurface(IOUserClient *client, uint32_t id, SurfaceView &view, IOUserC
 // --- Sessions ---------------------------------------------------------------------------------------------------------------
 struct Client;
 
-// A buffer of a queue: guest memory of ours the device reads or writes in place (USERPTR), given to it by the scatter list of its
-// pages at every QBUF. Not MMAP: a host buffer comes out of the media_host pool, which a virtual device shares once at boot and two 4K
-// decoders (a lock screen's video and its still) outgrew; ours come from the guest's memory, as many as the codec asks.
+// Iris maps the USERPTR memory descriptor directly, or reuses the surface's kept mapping.
 struct Mapped {
     uint64_t length = 0;
-    IOBufferMemoryDescriptor *buffer = nullptr, *sg = nullptr;   // the bytes; their {start, length} list (physically contiguous)
-    uint64_t sgAddress = 0;
-    uint32_t sgBytes = 0, sgCapacity = 0;   // sgCapacity: what m.sg holds (a direct slot keeps its list from surface to surface)
-    bool sharedSg = false;                  // m.sg is one of gSgLists', given back, not freed
+    IOBufferMemoryDescriptor *buffer = nullptr;
     uint8_t *bytes = nullptr;
     bool queued = false;
     // A CAPTURE buffer that is one of the guest's pool surfaces (Session::direct): its pages in the guest process, wired; the
@@ -703,54 +698,18 @@ int ioctl(Session *s, uint32_t code, void *payload, uint32_t out, uint32_t in) {
     return iris_media_ioctl(s->device, s->v4l2, code, payload, out, in);
 }
 
-struct SgEntry { uint64_t start; uint32_t length, padding; };   // one run of a buffer's pages
-
-// The lists of direct slots: physically contiguous (the device reads each from one descriptor), about 100 KB for a 4K P010
-// frame whose pages are all apart, and a guest that has been up a while has no such run free; made once and kept for every
-// session after (MaxSgLists of them, any session's slots).
-constexpr unsigned MaxSgLists = 64;
-constexpr uint32_t SgListBytes = 128u << 10;   // 8192 entries: 32 MiB of pages
-IOLock *gSgLock;
-IOBufferMemoryDescriptor *gSgLists[MaxSgLists];
-bool gSgBusy[MaxSgLists];
-
-IOBufferMemoryDescriptor *takeSgList() {
-    IOLockLock(gSgLock);
-    IOBufferMemoryDescriptor *list = nullptr;
-    for (unsigned i = 0; i < MaxSgLists && !list; ++i) {
-        if (gSgBusy[i]) continue;
-        if (!gSgLists[i])
-            gSgLists[i] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, IOOptionBits(kIODirectionOut) |
-                                                                           IOOptionBits(kIOMemoryPhysicallyContiguous), SgListBytes,
-                                                                           0x0000fffffffff000ULL);
-        if (gSgLists[i]) { gSgBusy[i] = true; list = gSgLists[i]; }
-        else break;
-    }
-    IOLockUnlock(gSgLock);
-    return list;
-}
-
-void giveSgList(IOBufferMemoryDescriptor *list) {
-    IOLockLock(gSgLock);
-    for (unsigned i = 0; i < MaxSgLists; ++i) if (gSgLists[i] == list) gSgBusy[i] = false;
-    IOLockUnlock(gSgLock);
-}
-
 void unmapBuffer(Session *s, Mapped &m) {
     if (m.buffer) { m.buffer->complete(); m.buffer->release(); }
     if (m.keep >= 0) s->kept.park(*vt_host_kept, m.keep);   // let go by the caller, once the device's queue is gone
     else if (m.memory) { m.memory->complete(); m.memory->release(); }
-    if (m.sharedSg && m.sg) { giveSgList(m.sg); m.sg = nullptr; }
-    OSSafeReleaseNULL(m.sg);
     m = Mapped();
 }
 
 // Buffer `index` of the queue (after REQBUFS with USERPTR): as long as the device says (QUERYBUF's plane length, the queue's
-// sizeimage, which a USERPTR buffer must give exactly), wired, and the list of its pages, adjacent ones merged.
+// sizeimage, which a USERPTR buffer must give exactly), wired.
 // Pageable kernel memory that prepare() wires: the wiring waits for the pageout daemon to reclaim and compress pages where few are
 // free. A wired allocation (inTaskWithOptions without kIOMemoryPageable) does not: at the lock screen, with 20-50 MB free, every
 // 4K buffer (13 MB capture, 6.6 MB bitstream) came back null, and VideoToolbox fell back to software decoding.
-bool scatter(Mapped &m, IOMemoryDescriptor *memory);
 bool mapBuffer(Session *s, uint32_t type, uint32_t index, Mapped &m) {
     V4l2Buffer b = {};
     b.index = index; b.type = type; b.memory = MemoryUserPtr; b.length = 1;
@@ -761,17 +720,11 @@ bool mapBuffer(Session *s, uint32_t type, uint32_t index, Mapped &m) {
                                                            m.length, 16384);
     if (!m.buffer || m.buffer->prepare() != kIOReturnSuccess) { OSSafeReleaseNULL(m.buffer); failed(11, int32_t(m.length)); return false; }
     m.bytes = static_cast<uint8_t *>(m.buffer->getBytesNoCopy());
-    if (!scatter(m, m.buffer)) { unmapBuffer(s, m); return false; }
+    if (!m.bytes) { unmapBuffer(s, m); failed(11, int32_t(b.plane.length)); return false; }
     return true;
 }
 
-// The list of the pages of `memory` (prepared), adjacent ones merged, for the device: m.sg, m.sgAddress, m.sgBytes.
-bool scatter(Mapped &m, IOMemoryDescriptor *memory) {
-    // The device maps a queued buffer from its memory descriptor (iris_media_qbuf): no list of pages is made here.
-    return memory != nullptr && m.length != 0;
-}
-
-// QBUF of a buffer of ours: the v4l2_buffer names it by its kernel address (the device only echoes it) and its pages follow.
+// The device echoes the address. The descriptor supplies the mapping.
 int queueBuffer(Session *s, V4l2Buffer &b, const Mapped &m) {
     b.memory = MemoryUserPtr;
     b.length = 1;
@@ -1060,8 +1013,7 @@ __attribute__((noinline)) bool takeSurface(Session *s, unsigned index) {
     return true;
 }
 
-// Slot `index` without its surface (handed over, or going back): unwired; its list's memory and the device's length kept, a
-// physically contiguous allocation per frame being what a fragmented guest fails first.
+// Release the surface but keep the device's required length for the next one.
 void dropSurface(Session *s, Mapped &m) {
     if (m.keep >= 0) s->kept.idle(*vt_host_kept, m.keep);
     else if (m.memory) { m.memory->complete(); m.memory->release(); }
@@ -1122,13 +1074,6 @@ bool setUpDirect(Session *s) {
         if (r || !b.plane.length) { failed(10, r ? r : -1); return false; }
         Mapped &m = s->capture[i];
         m.length = b.plane.length;
-        // A list for any surface of this length (every page apart), kept across sessions.
-        if (!m.sg && m.length / 4096 + 2 <= SgListBytes / sizeof(SgEntry)) {
-            m.sg = takeSgList();
-            m.sharedSg = m.sg != nullptr;
-            m.sgCapacity = m.sg ? SgListBytes : 0;
-            if (!m.sg) failed(83, int32_t(i));
-        }
         if (!takeSurface(s, i)) {
             if (i == 0) return false;
             giveSurfacesBack(s);
@@ -3687,10 +3632,6 @@ void *vt_host_client_open(void *transport, bool (*send)(void *, const uint8_t *,
     if (!gTableLock) {
         IOLock *lock = IOLockAlloc();
         if (!OSCompareAndSwapPtr(nullptr, lock, &gTableLock)) IOLockFree(lock);
-    }
-    if (!gSgLock) {
-        IOLock *lock = IOLockAlloc();
-        if (!OSCompareAndSwapPtr(nullptr, lock, &gSgLock)) IOLockFree(lock);
     }
     Client *c = new Client();
     if (!c) return nullptr;

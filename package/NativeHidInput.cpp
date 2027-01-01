@@ -306,6 +306,7 @@ class NativeHidInput : public IOHIDDevice {
     bool powerKeyOnly=false;
     bool ownsButtons=false;
     uint8_t motionKind=opd2515_motion::kNone;   // set together with sensorOnly
+    bool keyboardFirst=false;
     bool touchRetry=false;
     bool driverLogged=false;
     bool eventDriverFound=false;
@@ -589,6 +590,36 @@ class NativeHidInput : public IOHIDDevice {
         OSSafeReleaseNULL(cachedDriver);
         eventDriverFound=false;
     }
+    // The interface matches a sensor collection. CoreMotion looks up SPU usage pairs.
+    void publishMotionUsage(IOService *driver) {
+        const uint32_t sensor=opd2515_motion::kSensorUsage[motionKind];
+        const uint32_t spu=opd2515_motion::kSpuUsage[motionKind];
+        const uint32_t page=spu ? 0xff00u : 0x20u;
+        const uint32_t usage=spu ? spu : sensor;
+        OSArray *pairs=OSArray::withCapacity(2);
+        const unsigned count=spu ? 2 : 1;
+        for(unsigned i=0; pairs && i<count; ++i) {
+            OSDictionary *pair=OSDictionary::withCapacity(2);
+            OSNumber *p=OSNumber::withNumber(i ? 0x20u : page,32);
+            OSNumber *u=OSNumber::withNumber(i ? sensor : usage,32);
+            if(pair && p && u && pair->setObject("DeviceUsagePage",p) && pair->setObject("DeviceUsage",u))
+                pairs->setObject(pair);
+            OSSafeReleaseNULL(p);
+            OSSafeReleaseNULL(u);
+            OSSafeReleaseNULL(pair);
+        }
+        IORegistryEntry *targets[]={driver,driver->getParentEntry(gIOServicePlane)};
+        for(auto *target:targets) {
+            if(!target)continue;
+            target->setProperty("Built-In",true);
+            target->setProperty("PrimaryUsagePage",(unsigned long long)page,32);
+            target->setProperty("PrimaryUsage",(unsigned long long)usage,32);
+            if(pairs && pairs->getCount()==count)target->setProperty("DeviceUsagePairs",pairs);
+        }
+        sm8845_usbcon_printf("[hid-mot] %s page=0x%x usage=0x%x pairs=%u\r\n",
+            opd2515_motion::kName[motionKind],page,usage,pairs ? pairs->getCount() : 0u);
+        OSSafeReleaseNULL(pairs);
+    }
     bool hasEventDriverCached() {
         if(cachedDriver && cachedDriver->isInactive()) {
             dropCachedDriver();
@@ -599,6 +630,7 @@ class NativeHidInput : public IOHIDDevice {
             cachedDriver=driver;
             eventDriverFound=driver!=nullptr;
             if(driver) {
+                if(motionKind)publishMotionUsage(driver);
                 lastTiltOrient=lastCmOrient=-1;
                 motionReplays=0;
                 if(!driverLogged && !motionKind && (sensorOnly || powerKeyOnly)) {
@@ -782,7 +814,7 @@ public:
     OSNumber *newVendorIDNumber() const override {return motionKind?OSNumber::withNumber(opd2515_motion::kVendorId,32):nullptr;}
     OSNumber *newProductIDNumber() const override {return motionKind?OSNumber::withNumber(opd2515_motion::kProductId[motionKind],32):nullptr;}
     OSString *newTransportString() const override {
-        if(motionKind)return OSString::withCString("ADSP");
+        if(motionKind)return OSString::withCString(keyboardFirst?"SPU":"ADSP");
         if(powerKeyOnly)return OSString::withCString("SPMI");
         return OSString::withCString(sensorOnly?"SPU":touchOnly?"SPI":"Virtual");
     }
@@ -799,18 +831,12 @@ public:
         }
         if(motionKind) {
             size_t length=0;const unsigned char *bytes=opd2515_motion::descriptor(motionKind,&length);
-            unsigned mode=0;
-            PE_parse_boot_argn("sns-hid2",&mode,sizeof(mode));
-            if(bytes && mode==2u) {
-                // The prefix contains a single constant input. Report 1 is never sent.
-                static constexpr unsigned char prefix[]={
-                    0x05,0x01,0x09,0x06,0xa1,0x01,0x85,0x01,0x75,0x08,0x95,0x01,0x81,0x03,0xc0
-                };
-                unsigned char prefixed[sizeof(prefix)+128u];
-                if(length>sizeof(prefixed)-sizeof(prefix))return kIOReturnBadArgument;
-                memcpy(prefixed,prefix,sizeof(prefix));
-                memcpy(prefixed+sizeof(prefix),bytes,length);
-                *out=IOBufferMemoryDescriptor::withBytes(prefixed,sizeof(prefix)+length,kIODirectionNone);
+            if(bytes && keyboardFirst) {
+                unsigned char prefixed[sizeof(descriptor)+128u];
+                if(length>128u)return kIOReturnBadArgument;
+                memcpy(prefixed,descriptor,sizeof(descriptor));
+                memcpy(prefixed+sizeof(descriptor),bytes,length);
+                *out=IOBufferMemoryDescriptor::withBytes(prefixed,sizeof(descriptor)+length,kIODirectionNone);
             } else {
                 *out=bytes?IOBufferMemoryDescriptor::withBytes(bytes,length,kIODirectionNone):nullptr;
             }
@@ -863,7 +889,12 @@ public:
         // Request the normal generic HID event personality for this owned
         // keyboard. This is a matching property, not a client entitlement.
         // The split devices match the event driver by interface VID/PID.
-        if(!motionKind && !setProperty("HIDDefaultBehavior",true))return false;
+        if(motionKind) {
+            unsigned mode=0;
+            PE_parse_boot_argn("sns-hid2",&mode,sizeof(mode));
+            keyboardFirst=mode==2;
+        }
+        if((!motionKind || keyboardFirst) && !setProperty("HIDDefaultBehavior",true))return false;
         if(powerKeyOnly) {
             // Dedicated Consumer Control (0x0C/0x01) service matching in-kernel
             // IOHIDEventDriver (IOProbeScore = 50000) so physical Power/Volume

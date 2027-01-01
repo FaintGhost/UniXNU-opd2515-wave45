@@ -806,9 +806,10 @@ struct CpuGovConfig {
 // service allows with the screen off: 2016 MHz on the middle cores, 2476.8 MHz on the big ones. busyMs stays 0 without that setting.
 constexpr uint32_t kDarkBusyMs = 300u;
 inline uint32_t screenOffCeiling(const ScmiPerfLevel *levels, uint32_t count,
-                                 uint32_t ceiling, bool off, uint32_t domain = 0u, uint32_t busyMs = 0u) {
+                                 uint32_t ceiling, bool off, uint32_t domain = 0u, uint32_t busyMs = 0u,
+                                 bool saver = false) {
     if (!off) return ceiling;
-    const uint32_t khz = busyMs < kDarkBusyMs ? 1200000u : domain == 0u ? 2016000u : 2476800u;
+    const uint32_t khz = saver || busyMs < kDarkBusyMs ? 1200000u : domain == 0u ? 2016000u : 2476800u;
     const uint32_t cap = scmiLevelAtMostKhz(levels, count, khz);
     return cap < ceiling ? cap : ceiling;
 }

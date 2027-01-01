@@ -450,6 +450,9 @@ bool opd2515_gpu_agx_up(void);
     replace('#include "NativeSnapshotPin.h"', '#include "NativeSnapshotPin.h"\n#include "Opd2515UiShot.h"')
     replace('    void snapshotLocked() {', '''    friend void opd2515_ui_snapshot(Opd2515UiShot *);
     void snapshotLocked(Opd2515UiShot *shot) {''')
+    # flip() publishes the pending stride before the displayed slot changes.
+    replace('a->srcStride=d->shownStride;',
+            'a->srcStride=uint32_t(native_legacy_surface_stride(d->directSlots[d->shownSlot].surface));')
     start = '        uint8_t *out=reinterpret_cast<uint8_t *>(args.bootMap->getVirtualAddress());'
     copy = text[text.index(start):text.index('        auto endAction=', text.index(start))]
     replace(copy, '''        if(shot) {

@@ -8,6 +8,7 @@
 #include "Opd2515Rproc.h"
 #include "Opd2515RprocProto.h"
 #include "Opd2515OrientProto.h"
+#include "Opd2515MotionHid.h"
 #include "Opd2515AuxProto.h"
 
 #include <IOKit/IOLib.h>
@@ -2487,6 +2488,13 @@ extern "C" uint32_t opd2515_sensors_get_motion(int32_t outAccelMmS2[3], int32_t 
         for (unsigned v = 0u; v < 3u; ++v) out[k][v] = vector[v];
         outSamples[k] = n;
         have |= 1u << k;
+    }
+    const int32_t test = __atomic_load_n(&gSns->fakeOrient, __ATOMIC_ACQUIRE);
+    if (test >= 0 && test <= 3) {
+        opd2515_motion::testGravity(test, outAccelMmS2, outGyroMradS);
+        *outOrient = test;
+        outSamples[0] = outSamples[1] = static_cast<uint32_t>(nowMs());
+        return 7u;
     }
     const int32_t o = __atomic_load_n(&gSns->pubOrient, __ATOMIC_ACQUIRE);
     if (o >= 0 && o <= 3) { *outOrient = o; have |= 4u; }

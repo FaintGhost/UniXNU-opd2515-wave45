@@ -43,6 +43,12 @@ int main() {
     }
     using namespace opd2515_power;
     assert(!powerModeBusyToPrime(kPowerSaver));
+    ScmiPerfLevel levels[] = {{0,384000},{1,1152000},{2,1497600},{3,1862400},{4,2476800}};
+    assert(screenOffCeiling(levels,5,4,true,1,60000,true)==1);
+    assert(screenOffCeiling(levels,5,4,true,0,60000,true)==1);
+    assert(screenOffCeiling(levels,5,0,true,1,60000,true)==0);
+    assert(screenOffCeiling(levels,5,4,false,1,60000,true)==4);
+    assert(screenOffCeiling(levels,5,4,true,1,60000,false)==4);
     assert(kSaverCapKhz[0] < kStockHoldKhz[0] && kSaverCapKhz[1] < kStockHoldKhz[1]);
 }
 '''

@@ -96,7 +96,22 @@ int main() {
     using namespace opd2515_motion;
     unsigned char motion[kOrientReportBytes];
     const uint8_t flags[] = {2, 16, 4, 8};
+    assert(kSensorUsage[kAccel]==0x73 && kSensorUsage[kGyro]==0x7a && kSensorUsage[kOrient]==0x8a);
+    assert(kSpuUsage[kAccel]==3 && kSpuUsage[kGyro]==9 && kSpuUsage[kOrient]==0);
+    for (unsigned kind = kAccel; kind < kKinds; ++kind) {
+        size_t length = 0;
+        const auto *bytes = opd2515_motion::descriptor(kind, &length);
+        assert(bytes && length >= 8 && bytes[1] == 0x20 && bytes[3] == kSensorUsage[kind]);
+        assert(bytes[7] == kReportId[kind]);
+    }
+    const int32_t gravity[][2] = {{0,9806},{-9806,0},{0,-9806},{9806,0}};
+    const uint8_t timestamp[] = {0x75,0x40,0x95,0x01,0x81,0x02,0xc0,0xc0};
+    assert(!memcmp(kOrientDescriptor + sizeof(kOrientDescriptor) - sizeof(timestamp),timestamp,sizeof(timestamp)));
     for (int rotation = 0; rotation < 4; ++rotation) {
+        int32_t accel[3]={1,2,3},gyro[3]={4,5,6};
+        testGravity(rotation,accel,gyro);
+        assert(accel[0]==gravity[rotation][0] && accel[1]==gravity[rotation][1] && accel[2]==0);
+        assert(gyro[0]==0 && gyro[1]==0 && gyro[2]==0);
         packOrient(rotation, 0x0807060504030201ULL, motion);
         assert(motion[0] == 5 && motion[1] == flags[rotation]);
         for (unsigned i = 0; i < 8; ++i) assert(motion[i + 2] == i + 1);
