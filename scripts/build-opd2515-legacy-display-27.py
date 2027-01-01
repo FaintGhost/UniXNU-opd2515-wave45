@@ -966,6 +966,7 @@ qbt_transport_obj = OUT / 'qbt_transport.o'
 fairplay_pager_src = KITS / 'apple-auth-store/FairPlayPager.c'
 fairplay_pager_obj = OUT / 'FairPlayPager.o'
 
+# As in the upstream incremental build, use -Os for cold drivers to fit the 24A446 code slot.
 board_specs = [
     # (compiler, src, dst, extra, werror)
     (compile_c, KITS / 'Opd2515Firmware.c', OUT / 'Opd2515Firmware.o', (), True),
@@ -987,10 +988,10 @@ board_specs = [
     (compile_cpp, KITS / 'Opd2515Audio27.cpp', OUT / 'Opd2515Audio27.o', (), True),
     (compile_cpp, KITS / 'ShengAudioService.cpp', OUT / 'ShengAudioService.o', (), True),
     (compile_cpp, KITS / 'Opd2515Battery.cpp', OUT / 'Opd2515Battery.o', (), True),
-    (compile_cpp, KITS / 'Opd2515FastChg.cpp', OUT / 'Opd2515FastChg.o', (), True),
-    (compile_cpp, KITS / 'Opd2515PenChg.cpp', OUT / 'Opd2515PenChg.o', (), True),
+    (compile_cpp, KITS / 'Opd2515FastChg.cpp', OUT / 'Opd2515FastChg.o', ('-Os',), True),
+    (compile_cpp, KITS / 'Opd2515PenChg.cpp', OUT / 'Opd2515PenChg.o', ('-Os',), True),
     (compile_cpp, KITS / 'Opd2515Smc.cpp', OUT / 'Opd2515Smc.o', (), True),
-    (compile_cpp, KITS / 'Opd2515ThermalPower.cpp', OUT / 'Opd2515ThermalPower.o', (), True),
+    (compile_cpp, KITS / 'Opd2515ThermalPower.cpp', OUT / 'Opd2515ThermalPower.o', ('-Os',), True),
     (compile_cpp, KITS / 'Opd2515IdleDisplay.cpp', OUT / 'Opd2515IdleDisplay.o', (), True),
     (compile_cpp, KITS / 'Opd2515HwMon.cpp', OUT / 'Opd2515HwMon.o',
      (f'-DOPD2515_BUILD_SHA="{OPD_BUILD_SHA}"',
@@ -1004,12 +1005,12 @@ board_specs = [
     (compile_cpp, KITS / 'Opd2515PmicIrq.cpp', OUT / 'Opd2515PmicIrq.o', (), True),
     (compile_cpp, KITS / 'Opd2515Rtc.cpp', OUT / 'Opd2515Rtc.o', (), True),
     (compile_cpp, KITS / 'Opd2515Sensors.cpp', OUT / 'Opd2515Sensors.o', (), True),
-    (compile_cpp, KITS / 'Opd2515Camera.cpp', OUT / 'Opd2515Camera.o', (), True),
+    (compile_cpp, KITS / 'Opd2515Camera.cpp', OUT / 'Opd2515Camera.o', ('-Os',), True),
     (compile_cpp, KITS / 'Opd2515CameraService.cpp', OUT / 'Opd2515CameraService.o', (), True),
     (compile_cpp, KITS / 'Opd2515Flash.cpp', OUT / 'Opd2515Flash.o', (), True),
     (compile_cpp, KITS / 'Opd2515VideoProbe.cpp', OUT / 'Opd2515VideoProbe.o', iris_cpp_incs, True),
-    (compile_cpp, KITS / 'Opd2515Usb.cpp', OUT / 'Opd2515Usb.o', (), True),
-    (compile_cpp, KITS / 'Opd2515Dp.cpp', OUT / 'Opd2515Dp.o', (), True),
+    (compile_cpp, KITS / 'Opd2515Usb.cpp', OUT / 'Opd2515Usb.o', ('-Os',), True),
+    (compile_cpp, KITS / 'Opd2515Dp.cpp', OUT / 'Opd2515Dp.o', ('-Os',), True),
     (compile_bsd_c, KITS / 'Opd2515VfsFw.c', OUT / 'Opd2515VfsFw.o', (), True),
     (compile_bsd_c, fairplay_pager_src, fairplay_pager_obj, ('-I', str(KITS / 'apple-auth-store')), False),
     (compile_cpp, IRIS_DIR / 'kernel/IrisMedia.cpp', OUT / 'iris_IrisMedia.o', iris_cpp_incs, False),
