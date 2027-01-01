@@ -1,0 +1,64 @@
+# Pin the 24A446 clock ABIs whose reference-order matches disappear with the 5/4 timebase.
+# The original kernelcache and each original function are checked by XnuPrelink.
+diff --git a/fixtures/fileset-24A446-opd2515-clock-symbols.json b/fixtures/fileset-24A446-opd2515-clock-symbols.json
+new file mode 100644
+--- /dev/null
++++ b/fixtures/fileset-24A446-opd2515-clock-symbols.json
+@@ -0,0 +1,57 @@
++{
++  "inputs": {
++    "kernelcache_sha256": "38e6d9fa5f789b8228f4617ef4c6d2a3fd8ab564abdc9b62920f1db53fc1780a",
++    "entry": "com.apple.kernel"
++  },
++  "functions": [
++    {
++      "original": "0xfffffe000acf438c",
++      "original_size": 144,
++      "original_sha256": "567c3d9991f4e9f7cda825d98dce7877efad6e708cedcd4e0afcf2f9da0de672",
++      "native_symbol": "_clock_interval_to_deadline",
++      "evidence": "Between delay and nanoseconds_to_deadline. Converts the interval and scale, adds the current time with saturation and stores through argument 3. Matches OPD2515 maps 52120815666 and 53009324491."
++    },
++    {
++      "original": "0xfffffe000acf44a4",
++      "original_size": 64,
++      "original_sha256": "179111308c135ac458a081ce0d86e8e9946341c5282023656ba379ba7906cc06",
++      "native_symbol": "_clock_absolutetime_interval_to_deadline",
++      "evidence": "After nanoseconds_to_deadline. Adds the absolute interval in x0 to uptime with saturation and stores through x1. Matches OPD2515 maps 52120815666 and 53009324491."
++    },
++    {
++      "original": "0xfffffe000acf450c",
++      "original_size": 52,
++      "original_sha256": "964bde8ab9402cea559d37b4392e351f2ce9065ecd5d9339d68ed93421373201",
++      "native_symbol": "_clock_get_uptime",
++      "evidence": "After mach_continuous_time. Reads the counter with a stable per-CPU offset and writes uptime through x0. Matches OPD2515 maps 52120815666 and 53009324491."
++    },
++    {
++      "original": "0xfffffe000acf454c",
++      "original_size": 24,
++      "original_sha256": "dae25baaabf37d23ebe6998edcda56444a0b5669c43a519ca1ccec0405fbca68",
++      "native_symbol": "_continuoustime_to_absolutetime",
++      "evidence": "Immediately precedes absolutetime_to_continuoustime. Subtracts the sleep offset with a floor at zero. Matches OPD2515 maps 52120815666 and 53009324491."
++    },
++    {
++      "original": "0xfffffe000aecef24",
++      "original_size": 48,
++      "original_sha256": "abb7c19ec8e64fd9442b0ac63d517c44dd947f80781419e9cf943ce14161035b",
++      "native_symbol": "_mach_absolute_time",
++      "evidence": "Between rtclock_init and clock_get_system_microtime. Reads the counter with a stable per-CPU offset, returning the sum in x0. Matches OPD2515 maps 52120815666 and 53009324491."
++    },
++    {
++      "original": "0xfffffe000b27bbd0",
++      "original_size": 192,
++      "original_sha256": "d12e0e2f1138f81969c87fbb57ddbd8df1ae46c134401848e22b8ba786a5232f",
++      "native_symbol": "_tsleep",
++      "evidence": "Between msleep1 and tsleep0. Converts timeout ticks into a deadline and tail calls _sleep, passing zero for an indefinite wait. Matches OPD2515 maps 52120815666 and 53009324491."
++    },
++    {
++      "original": "0xfffffe000b29e1b8",
++      "original_size": 80,
++      "original_sha256": "7661e38afecd6803620d5e2c034796df916bb7de474be815001ee871929233c7",
++      "native_symbol": "_microuptime",
++      "evidence": "Between getitimer and timevalsub. Divides uptime into seconds and microseconds and stores the timeval fields at offsets 0 and 8. Matches OPD2515 maps 52120815666 and 53009324491."
++    }
++  ]
++}
