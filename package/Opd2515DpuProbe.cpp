@@ -35,6 +35,8 @@
 #include "Opd2515Colour.h"
 #include "Opd2515Dp.h"
 #include "Opd2515DpProto.h"
+#include "Opd2515Tfa9866Cnt.h"
+#include "Opd2515UiShot.h"
 
 extern "C" void opd2515_backlight_publish(int pct);
 extern "C" int opd2515_buttons_is_screen_off(void);
@@ -51,6 +53,8 @@ IOReturn armcpu_spi_mask(uint32_t intid, bool masked);
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 void sm8845_usbcon_register_reset_hook(void (*fn)(void));
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
+void sm8845_usbcon_write_atomic(const char *, uint32_t);
+uint32_t sm8845_usbcon_ring_pending(void);
 
 unsigned native_legacy_prepare_report(char *, unsigned);
 extern volatile uint64_t native_ram_block_resident_bytes, native_ram_block_failures, native_ram_block_unmap_pages;
@@ -176,6 +180,7 @@ constexpr uint32_t kMaskFpsSet  = 1u << 6;
 constexpr uint32_t kMaskUlpsTest = 1u << 7;
 constexpr uint32_t kMaskHbmSet  = 1u << 8;
 constexpr uint32_t kMaskFpsIdle = 1u << 9;
+constexpr uint32_t kMaskUiShot = 1u << 10;
 
 static inline uint64_t pteLeafRo(uint64_t pa) {
     // 4 KiB page leaf: valid|page, AF=1, OSH=2, AP=RO(3), AttrIndx=0(NC), nG=1, UXN|PXN
@@ -1235,8 +1240,35 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
     return complete;
 }
 
+static void sendUiShot() {
+    auto *shot = static_cast<Opd2515UiShot *>(IOMallocData(sizeof(Opd2515UiShot)));
+    if (!shot) {
+        sm8845_usbcon_printf("\r\n[ui-shot] no memory\r\n");
+        return;
+    }
+    shot->ready = false;
+    if (!opd2515_buttons_is_screen_off()) opd2515_ui_snapshot(shot);
+    if (shot->ready && sm8845_usbcon_ring_pending() < 16384u) {
+        const uint32_t crc = opd2515_tfa9866_cnt::crc32Ieee(
+            reinterpret_cast<const uint8_t *>(shot->pixels), sizeof(shot->pixels));
+        sm8845_usbcon_printf("\r\n[ui-shot] begin %u %u\r\n", shot->Width, shot->Height);
+        char *line = reinterpret_cast<char *>(shot->scratch);
+        for (unsigned y = 0; y < shot->Height; ++y) {
+            const int n = snprintf(line, sizeof(shot->scratch), "\r\n@%03u ", y);
+            memcpy(line + n, shot->pixels[y], shot->Width);
+            memcpy(line + n + shot->Width, "\r\n", 2);
+            sm8845_usbcon_write_atomic(line, n + shot->Width + 2);
+        }
+        sm8845_usbcon_printf("\r\n[ui-shot] end %08x\r\n", crc);
+    } else {
+        sm8845_usbcon_printf("\r\n[ui-shot] unavailable\r\n");
+    }
+    IOFreeData(shot, sizeof(Opd2515UiShot));
+}
+
 __attribute__((noinline))
 void runProbeMask(uint32_t mask) {
+    if (mask & kMaskUiShot) sendUiShot();
     if (mask & kMaskAll) {
         const MdssUse use;
         if (!use.ok) {
@@ -1379,6 +1411,14 @@ int opd2515DpuUsbconCmd(const char *line) {
             "\r\n[dpu] direct: live=%u state=0x%08x bank=CB%u flips=%u faults=%u lastIova=0x%08x stride=%u CTL_FLUSH=0x%08x CB_FSR=0x%08x\r\n",
             gDir.live ? 1u : 0u, native_ufs_dpu_state, gDir.bank,
             gDir.flipCount, gDir.faultCount, gDir.lastIova, gDir.lastStride, fl, fsr);
+        return 1;
+    }
+    if (strcmp(arg, "shot") == 0) {
+        unsigned test = 0;
+        if (PE_parse_boot_argn("ui-test", &test, sizeof(test)) && test == 1u)
+            launchWorker(kMaskUiShot);
+        else
+            sm8845_usbcon_printf("\r\n[ui-shot] refused\r\n");
         return 1;
     }
     if (strcmp(arg, "timing") == 0) {

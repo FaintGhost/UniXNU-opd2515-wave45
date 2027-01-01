@@ -31,6 +31,8 @@
 #include <kern/clock.h>
 #include "Opd2515MotionHid.h"
 extern "C" void native_hid_input_observed(unsigned,int);
+extern "C" int opd2515_buttons_is_screen_off(void);
+extern "C" int opd2515_ui_key(unsigned modifiers, unsigned usage);
 extern "C" void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 extern "C" void native_hid_live_checkpoint(IOService *);
 extern "C" bool native_hid_input_requested(void);
@@ -736,6 +738,23 @@ class NativeHidInput : public IOHIDDevice {
         else {self->down=false;source->setTimeoutMS(1000);}
     }
 public:
+    static IOReturn testKeyAction(OSObject *owner,void *args,void *,void *,void *) {
+        auto *self=OSDynamicCast(NativeHidInput,owner);
+        if(!self || !self->hasEventDriverCached())return kIOReturnNotReady;
+        const uint8_t release[9]={1};
+        auto *up=IOBufferMemoryDescriptor::withBytes(release,sizeof(release),kIODirectionNone);
+        if(!up)return kIOReturnNoMemory;
+        auto *press=IOBufferMemoryDescriptor::withBytes(args,sizeof(release),kIODirectionNone);
+        IOReturn rc=kIOReturnNoMemory;
+        if(press) {
+            rc=self->submitReport(press);
+            const IOReturn released=self->submitReport(up);
+            if(rc==kIOReturnSuccess)rc=released;
+            press->release();
+        }
+        up->release();
+        return rc;
+    }
     void setTouchOnly() {touchOnly=true;}
     void setSensorOnly() {sensorOnly=true;}
     void setMotion(uint8_t kind) {sensorOnly=true;motionKind=kind;}
@@ -940,9 +959,23 @@ public:
     void free() override {dropCachedDriver();OSSafeReleaseNULL(inputLoop);IOHIDDevice::free();}
 };
 OSDefineMetaClassAndStructors(NativeHidInput,IOHIDDevice)
+// HidInputProbe retains the primary device for this boot.
+static NativeHidInput *testKeyboard;
+extern "C" int opd2515_ui_key(unsigned modifiers, unsigned usage) {
+    auto *device=__atomic_load_n(&testKeyboard,__ATOMIC_ACQUIRE);
+    if(!device || opd2515_buttons_is_screen_off() || native_touch_count ||
+       (modifiers & ~0x0au) || usage<4 || usage>56)return kIOReturnBadArgument;
+    uint8_t report[9]={1,static_cast<uint8_t>(modifiers),0,static_cast<uint8_t>(usage)};
+    return device->getWorkLoop()->runAction(NativeHidInput::testKeyAction,device,report);
+}
 extern "C" IOService *native_hid_input_allocate(void) {return new NativeHidInput;}
 extern "C" void native_hid_bind_buttons(IOService *device, IOService *provider) {
-    if(auto *input=OSDynamicCast(NativeHidInput,device))input->bindButtons(provider);
+    if(auto *input=OSDynamicCast(NativeHidInput,device)) {
+        input->bindButtons(provider);
+        unsigned test=0;
+        if(PE_parse_boot_argn("ui-test",&test,sizeof(test)) && test==1u)
+            __atomic_store_n(&testKeyboard,input,__ATOMIC_RELEASE);
+    }
 }
 extern "C" IOService *native_hid_touch_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setTouchOnly();return device;}
 extern "C" IOService *native_hid_sensor_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setSensorOnly();return device;}

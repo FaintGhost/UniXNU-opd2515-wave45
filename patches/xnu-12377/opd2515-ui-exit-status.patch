@@ -1,6 +1,6 @@
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -2353,2 +2353,27 @@
+@@ -2353,2 +2353,28 @@
  	exitval = p->p_xstat;
 +	/* Fixed service labels and numeric exit metadata only. */
 +	{
@@ -11,6 +11,7 @@
 +			"DocumentsApp", "Files", "fileproviderd", "iconservicesagen", "iconservicesd", "wifid",
 +			"kbd", "TextInputUIServi", "WiFiPicker", "WiFiSettings",
 +			"bluetoothd", "BlueTool", "locationd", "videocodecd", "MobileSafari",
++			"Weather", "weatherd", "WeatherWidget", "motiond",
 +			"akd", "appleaccountd", "accountsd", "cdpd", "apsd", "unixnu-anisetted",
 +			"unixnu-corefp-he", "unixnu-corefp-helper"
 +		};
@@ -52,7 +53,7 @@
  
  bool panic_on_exception_triage = false;
  
-@@ -957,5 +965,52 @@
+@@ -957,5 +965,56 @@
  		/* Note this may consume control flow if it decides the exception is unrecoverable. */
  		maybe_unrecoverable_exception_triage(exception, code);
  	}
@@ -79,6 +80,10 @@
 +			     strcmp(ui_name, "locationd") == 0 ||
 +			     strcmp(ui_name, "videocodecd") == 0 ||
 +			     strcmp(ui_name, "MobileSafari") == 0 ||
++			     strcmp(ui_name, "Weather") == 0 ||
++			     strcmp(ui_name, "weatherd") == 0 ||
++			     strcmp(ui_name, "WeatherWidget") == 0 ||
++			     strcmp(ui_name, "motiond") == 0 ||
 +			     strcmp(ui_name, "akd") == 0 ||
 +			     strcmp(ui_name, "appleaccountd") == 0 ||
 +			     strcmp(ui_name, "accountsd") == 0 ||

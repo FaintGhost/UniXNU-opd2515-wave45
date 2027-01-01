@@ -446,6 +446,21 @@ bool opd2515_gpu_agx_up(void);
     replace('const uint32_t flush=mdp[kCtlFlush/4];', 'const uint32_t flush=opd2515_dpu_flushed()?0u:3u;')
     replace('        if(pending && !late){armLatchTimer(false);return;}', '''        if(pending && !late){armLatchTimer(false);return;}
         opd2515_trace_latch(latchRequest,latchNow,pendingE1.fenceWaitUs,ns,pending);''')
+    # Reuse the displayed slot pin. Release it before the USB worker transmits the sample.
+    replace('#include "NativeSnapshotPin.h"', '#include "NativeSnapshotPin.h"\n#include "Opd2515UiShot.h"')
+    replace('    void snapshotLocked() {', '''    friend void opd2515_ui_snapshot(Opd2515UiShot *);
+    void snapshotLocked(Opd2515UiShot *shot) {''')
+    start = '        uint8_t *out=reinterpret_cast<uint8_t *>(args.bootMap->getVirtualAddress());'
+    copy = text[text.index(start):text.index('        auto endAction=', text.index(start))]
+    replace(copy, '''        if(shot) {
+            shot->sample(args.source,args.width,args.height,args.srcStride);
+        } else {
+''' + ''.join('    ' + line for line in copy.splitlines(True)) + '        }\n')
+    replace('extern "C" void native_legacy_direct_snapshot(void) {', '''extern "C" void native_legacy_direct_snapshot(void) {
+    opd2515_ui_snapshot(nullptr);
+}
+extern "C" void opd2515_ui_snapshot(Opd2515UiShot *shot) {''')
+    replace('d->snapshotLocked();', 'd->snapshotLocked(shot);')
     replace('        ++directClock;', '''        const uint64_t pitch=native_legacy_surface_stride(surface);
         if(pitch<kBootStride || pitch>16384 || memory->getLength()<pitch*2520)return -1;
         ++directClock;''')

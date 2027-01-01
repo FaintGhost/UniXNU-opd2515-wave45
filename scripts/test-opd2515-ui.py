@@ -20,6 +20,7 @@ src = r'''
 #include <cstdarg>
 #include <string>
 #include "Opd2515MotionHid.h"
+#include "Opd2515UiShot.h"
 static std::string usb;
 void sm8845_usbcon_printf(const char *fmt, ...) {
     char buf[384];
@@ -67,7 +68,31 @@ void IOLog(const char *,...){}
 void IOLogv(const char *,va_list){}
 #define __printflike(a,b)
 ''' + section('Opd2515AgxAccelerator','static IOLock * agx_marks_lock','/* is name one of list') + r'''
+struct Screen {
+    static constexpr uint32_t stride=6784;
+    bool shortRead=false;
+    uint64_t getLength() { return uint64_t(stride)*2520; }
+    size_t readBytes(uint64_t offset, uint8_t *line, size_t length) {
+        assert(offset%stride==0 && length==6720 && offset+length<=getLength());
+        memset(line,0,length);
+        if(offset==stride)line[4+2]=255;
+        if(offset==2518*stride)memset(line+1678*4,255,3);
+        return shortRead ? length-1 : length;
+    }
+};
 int main() {
+    static Opd2515UiShot shot;
+    Screen screen;
+    shot.sample(&screen,1680,2520,Screen::stride);
+    assert(shot.ready && shot.pixels[0][0]=='T' && shot.pixels[0][1]=='A');
+    assert(shot.pixels[839][559]=='/' && sizeof(shot.pixels)==470400);
+    shot.sample(&screen,1680,2520,6719);
+    assert(!shot.ready);
+    shot.sample(&screen,1680,2520,8192);
+    assert(!shot.ready);
+    screen.shortRead=true;
+    shot.sample(&screen,1680,2520,Screen::stride);
+    assert(!shot.ready);
     using namespace opd2515_motion;
     unsigned char motion[kOrientReportBytes];
     const uint8_t flags[] = {2, 16, 4, 8};
@@ -135,7 +160,7 @@ int main() {
     recordSwapStage(0, &y);
     opd2515_trace_latch(&y,nowUs,0,0,false);
     assert(usb.empty());
-    puts("PASS motion reports, opt-in, bounds, replay, interrupt, lift, AIR and swap timebase");
+    puts("PASS screen sampling, motion reports, opt-in, bounds, replay, interrupt, lift, AIR and swap timebase");
 }
 '''
 with tempfile.TemporaryDirectory() as directory:

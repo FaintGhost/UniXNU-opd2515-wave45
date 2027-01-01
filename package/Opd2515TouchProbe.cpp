@@ -50,6 +50,7 @@ void opd2515_touch_hid_sim_gesture(uint32_t kind);
 void opd2515_touch_hid_dump_ioreg(void);
 void opd2515_touch_hid_sync_uuid(void);
 void opd2515_touch_hid_inject_tap(int32_t x, int32_t y);
+int opd2515_ui_key(unsigned modifiers, unsigned usage);
 void opd2515_touch_hid_inject_move(int32_t x, int32_t y);
 void opd2515_touch_hid_inject_dblclick(int32_t x, int32_t y);
 void opd2515_touch_hid_inject_rclick(int32_t x, int32_t y);
@@ -1341,6 +1342,16 @@ static int opd2515TouchUsbconCmd(const char *line) {
             opd2515_touch_hid_sim_gesture(kind);
         } else {
             sm8845_usbcon_printf("\r\n[touch] usage: touch sim <move_tap|rclick|scroll|3f_up|4f_toggle|drag>\r\n");
+        }
+        return 1;
+    }
+    if (strncmp(arg, "key ", 4) == 0) {
+        int32_t key[2];
+        if (parseTestGesture(arg + 4, key, 2) == 2) {
+            const int rc = opd2515_ui_key(static_cast<unsigned>(key[0]), static_cast<unsigned>(key[1]));
+            sm8845_usbcon_printf("\r\n[ui-test] key rc=0x%x\r\n", static_cast<unsigned>(rc));
+        } else {
+            sm8845_usbcon_printf("\r\n[ui-test] refused\r\n");
         }
         return 1;
     }
