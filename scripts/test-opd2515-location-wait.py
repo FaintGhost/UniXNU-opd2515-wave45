@@ -5,6 +5,11 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 patch = (root/'patches/xnu-12377/opd2515-location-backoff.patch').read_text()
+audit = (root/'scripts/build-opd2515-legacy-display-27.py').read_text()
+kernel_symbols = audit.split('kernel_provided = {',1)[1].split('}',1)[0]
+for name in ('opd2515_loc_wait_tid','opd2515_loc_wait_until','opd2515_loc_wait_count'):
+    assert repr(name) in kernel_symbols
+    assert f'+uint64_t {name};' in patch or f'+uint32_t {name};' in patch
 body = '\n'.join(line[1:] for line in patch.splitlines() if line.startswith('+') and not line.startswith('+++'))
 branch = body.index('\tif (option')
 probe = (root/'package/BootUiTraceProbe.c').read_text()

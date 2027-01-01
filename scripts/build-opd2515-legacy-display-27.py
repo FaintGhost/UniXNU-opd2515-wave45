@@ -1125,6 +1125,7 @@ def audit_wave45(storage, display):
         'opd2515_sleep_ready', 'opd2515_cluster_qos_mask', 'opd2515_sched_get_amp_status',
         'opd2515_cpu_idle_mach', 'opd2515_idle_enqueue', 'opd2515_idle_mode', 'opd2515_idle_set_mode',
         'opd2515_amp_busy',
+        'opd2515_loc_wait_tid', 'opd2515_loc_wait_until', 'opd2515_loc_wait_count',
         'opd2515_psci_idle_get_ext', 'opd2515_psci_idle_get_mode', 'opd2515_psci_idle_get_stats',
         'opd2515_psci_idle_probe', 'opd2515_psci_idle_set_mode', 'opd2515_psci_idle_set_ui_until',
         'opd2515_usb_console_sleep',
