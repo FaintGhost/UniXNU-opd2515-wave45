@@ -29,6 +29,8 @@ opd2515-appsync-user-trust.patch
 opd2515-gpupool-device-pager-close.patch
 # Wave 4+5: Wi-Fi, CPU idle, AMP Edge scheduler, USB host PM, NECP/NVRAM, platform sleep, Audio HAL, AppleAuthStore & MusicBridge.
 0012-wifi-kev-cluster-mbuf.patch
+# UniXNU/UniXNU #435 (4a9aab78). Drop when the pinned arm64e series includes it.
+kqueue-wl-discover-only.patch
 0013-opd2515-cpu-idle-helper.patch
 0014-opd2515-psci-cpu-idle.patch
 opd2515-usb-host-pm.patch
