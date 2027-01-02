@@ -249,8 +249,11 @@ artwork-display-gamut = "sRGB"
 
 [adt.product.u32]
 thin-bezel = 1
-display-corner-radius = 120
 builtin-battery = 1
+
+[adt.product.bytes]
+# Four 117 px corners at 2x. MobileGestalt reads two little-endian u32s in points.
+display-corner-radius = "7500000002000000"
 
 [adt.buttons.string]
 compatible = "buttons"
